@@ -1,0 +1,59 @@
+name: Release candidate
+
+# Publishes each commit on main that passes CI as a prerelease, vX.Y.Z-rcNNN, one patch ahead of
+# the latest release. Only machines that pin the module at "latest with prerelease" take it.
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-candidate
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      # actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Pick the tag
+        id: next
+        env:
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: scripts/next_rc_tag.sh "$HEAD_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Tag the commit
+        if: steps.next.outputs.tag != ''
+        env:
+          TAG: ${{ steps.next.outputs.tag }}
+        run: |
+          git tag "$TAG"
+          git push origin "$TAG"
+
+      # A tag pushed with the default GITHUB_TOKEN does not trigger deploy.yml, so this publishes.
+      # viamrobotics/build-action@v1.7.4
+      - name: Publish module
+        if: steps.next.outputs.tag != ''
+        uses: viamrobotics/build-action@76223a61df515ed39aed8836611e71e868c06d66
+        with:
+          version: ${{ steps.next.outputs.tag }}
+          ref: ${{ github.event.workflow_run.head_sha }}
+          key-id: ${{ secrets.viam_key_id }}
+          key-value: ${{ secrets.viam_key_value }}
+          token: ${{ github.token }}
