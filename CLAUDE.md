@@ -1,7 +1,7 @@
 # Working on dispatch
 
 The [README](README.md) covers the code layout and the
-[model documentation](viam-labs_dispatch_job-board.md) covers every config
+[model documentation](viam_dispatch_job-board.md) covers every config
 attribute and call; read those rather than guessing.
 
 ## What this is, and what it is not

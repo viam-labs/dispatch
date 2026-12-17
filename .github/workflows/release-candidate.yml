@@ -54,6 +54,6 @@ jobs:
         with:
           version: ${{ steps.next.outputs.tag }}
           ref: ${{ github.event.workflow_run.head_sha }}
-          key-id: ${{ secrets.viam_key_id }}
-          key-value: ${{ secrets.viam_key_value }}
+          key-id: ${{ secrets.VIAM_DEV_API_KEY_ID }}
+          key-value: ${{ secrets.VIAM_DEV_API_KEY }}
           token: ${{ github.token }}

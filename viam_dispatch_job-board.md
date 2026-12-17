@@ -1,4 +1,4 @@
-# Model viam-labs:dispatch:job-board
+# Model viam:dispatch:job-board
 
 A job board for office robots. Stations (Cappuccina, package-buddy, …) post
 jobs; a robot's routine claims them one at a time with `next_job`; and both

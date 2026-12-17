@@ -9,10 +9,10 @@ and each station decides how it loads the robot.
 
 ## Models
 
-- [`viam-labs:dispatch:job-board`](viam-labs_dispatch_job-board.md) — a
+- [`viam:dispatch:job-board`](viam_dispatch_job-board.md) — a
   generic service whose DoCommands are the board's calls (`post_job`,
   `next_job`, `set_handoff`, `finish_job`, …). The
-  [model documentation](viam-labs_dispatch_job-board.md) is the reference
+  [model documentation](viam_dispatch_job-board.md) is the reference
   for every config attribute and call.
 
 ## Code layout
@@ -47,5 +47,6 @@ Every commit on `main` that passes CI is published as a release candidate
 gh workflow run release.yml -f bump=patch
 ```
 
-Publishing needs the repository secrets `viam_key_id` and `viam_key_value`:
-an organization API key for the `viam-labs` namespace.
+Publishing uses the GitHub organization secrets `VIAM_DEV_API_KEY_ID` and
+`VIAM_DEV_API_KEY`, an API key for the Viam organization that owns the
+module.

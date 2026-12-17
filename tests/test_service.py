@@ -13,7 +13,7 @@ from dispatch.board import BoardError  # noqa: E402
 from dispatch.service import CALLS, JobBoardService  # noqa: E402
 from dispatch.settings import ConfigError  # noqa: E402
 
-DOC = Path(__file__).resolve().parent.parent / "viam-labs_dispatch_job-board.md"
+DOC = Path(__file__).resolve().parent.parent / "viam_dispatch_job-board.md"
 
 
 def config(**attributes):

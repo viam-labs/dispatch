@@ -1,14 +1,14 @@
 {
   "$schema": "https://dl.viam.dev/module.schema.json",
-  "module_id": "viam-labs:dispatch",
+  "module_id": "viam:dispatch",
   "visibility": "private",
   "url": "https://github.com/viam-labs/dispatch",
   "description": "A job board for office robots: stations post jobs, robots claim them one at a time, and both trade a handoff status through it",
   "models": [
     {
       "api": "rdk:service:generic",
-      "model": "viam-labs:dispatch:job-board",
-      "markdown_link": "viam-labs_dispatch_job-board.md"
+      "model": "viam:dispatch:job-board",
+      "markdown_link": "viam_dispatch_job-board.md"
     }
   ],
   "applications": null,

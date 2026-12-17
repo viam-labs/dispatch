@@ -43,7 +43,7 @@ def build_info() -> Dict[str, str]:
 
 
 class JobBoardService(Generic, EasyResource):
-    MODEL: ClassVar[Model] = Model(ModelFamily("viam-labs", "dispatch"), "job-board")
+    MODEL: ClassVar[Model] = Model(ModelFamily("viam", "dispatch"), "job-board")
 
     def __init__(self, name: str) -> None:
         super().__init__(name)
