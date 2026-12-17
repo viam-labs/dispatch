@@ -127,8 +127,13 @@ class JobBoardService(Generic, EasyResource):
             LOGGER.info("%s %s -> %s%s", name, dict(request), _summary(reply), " (%s)" % comment if comment else "")
         return reply
 
+    async def get_status(self, *, timeout: Optional[float] = None, **kwargs) -> Mapping[str, ValueTypes]:
+        """The resource's GetStatus: the same reply as the ``status`` call."""
+        return self.status({})
+
     def status(self, request: Mapping[str, Any]) -> Dict[str, Any]:
-        assert self.board is not None and self.settings is not None
+        if self.board is None or self.settings is None:
+            raise BoardError("the job board is not configured")
         return {
             "build": build_info(),
             "store": self.settings.store,

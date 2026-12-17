@@ -126,7 +126,41 @@ async def test_a_new_store_path_keeps_heartbeats(service, tmp_path):
     assert (await call(service, {"get_worker": {"worker": "tracer2a"}}))["known"] is True
 
 
+async def test_get_status_is_the_status_call(service):
+    await call(service, {"post_job": {"kind": "package", "station": "package-buddy"}})
+    await call(service, {"heartbeat": {"worker": "tracer2a", "mode": "ready"}})
+    status = await service.get_status()
+    via_command = await call(service, {"status": {}})
+    for reply in (status, via_command):
+        reply["workers"]["tracer2a"].pop("age_s")  # the clock moves between the two calls
+    assert status == via_command
+    assert status["jobs"]["queued"] == 1
+    assert status["workers"]["tracer2a"]["mode"] == "ready"
+    # It must survive the trip into a protobuf Struct, as GetStatusResponse carries it.
+    assert struct_to_dict(dict_to_struct(dict(status)))["kinds"] == ["coffee", "package"]
+
+
+async def test_get_status_over_grpc(service):
+    from viam.proto.common import GetStatusRequest
+    from viam.resource.manager import ResourceManager
+    from viam.services.generic.service import GenericRPCService
+
+    class Stream:
+        def __init__(self, request):
+            self.request, self.metadata, self.deadline, self.sent = request, {}, None, None
+
+        async def recv_message(self):
+            return self.request
+
+        async def send_message(self, message):
+            self.sent = message
+
+    stream = Stream(GetStatusRequest(name="dispatch"))
+    await GenericRPCService(ResourceManager([service])).GetStatus(stream)
+    assert struct_to_dict(stream.sent.result)["store"].endswith("jobs.sqlite")
+
+
 def test_every_call_is_documented():
     doc = DOC.read_text()
-    missing = [name for name in CALLS if "`%s`" % name not in doc]
+    missing = [name for name in CALLS + ("GetStatus",) if "`%s`" % name not in doc]
     assert not missing, "add a row for %s to %s" % (missing, DOC.name)

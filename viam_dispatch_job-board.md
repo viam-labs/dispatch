@@ -90,7 +90,19 @@ refused call returns an error.
 | `list_jobs` | Anyone | `state`, `station`, `limit` (default 100), all optional | `{"jobs": [...], "workers": {...}}`, newest job first |
 | `heartbeat` | The routine's heartbeat | `worker`; `mode`, `state`, `last_error` | `{"ok": true}` |
 | `get_worker` | Anyone | `worker` | `{"worker", "known", "stale", "job_id", "mode", "state", "last_error", "age_s"}`. `known` is false, and the last four are absent, until the worker's first heartbeat. `job_id` is the job it holds, or empty. |
-| `status` | Anyone | none | Build stamp, store path, settings, job counts by state, and every worker |
+| `status` | Anyone | none | The same reply as `GetStatus`, for tools that only send DoCommands |
+
+## GetStatus
+
+The service's `GetStatus` returns the build stamp, the store path, the
+settings, job counts by state, and every worker as `get_worker` describes it.
+
+```json
+{"build": {"commit": "77b1cbc", "built_at": "2026-12-17T22:56:23Z", "version": ""},
+ "store": ":memory:", "kinds": ["coffee", "package"], "station_priority": ["cappuccina", "package-buddy"],
+ "heartbeat_stale_sec": 60, "jobs": {"queued": 0, "claimed": 0, "done": 0, "failed": 0, "canceled": 0},
+ "workers": {}}
+```
 
 Heartbeats are kept in memory, so after a restart a worker is unknown (and
 stale) until its next one.
