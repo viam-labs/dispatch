@@ -1,7 +1,7 @@
 """The job board: jobs, their state rules, and the workers' heartbeats.
 
 Stations post jobs, a worker (a robot's routine) claims them one at a time
-with ``next_job``, and both sides read and patch the job's free-form
+with ``request_job``, and both sides read and patch the job's free-form
 ``data`` until the worker finishes it. The board enforces only the job's
 state; it never reads ``kind`` or ``data``. Where to load, where to deliver,
 who it is for and how the handoff is going are all keys in ``data``, agreed
@@ -50,9 +50,17 @@ CREATE TABLE IF NOT EXISTS jobs (
     created_at  REAL NOT NULL,
     updated_at  REAL NOT NULL,
     claimed_at  REAL,
-    finished_at REAL
+    finished_at REAL,
+    started     INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs (state);
+CREATE TABLE IF NOT EXISTS refusals (
+    job_id  INTEGER NOT NULL,
+    worker  TEXT NOT NULL,
+    reason  TEXT NOT NULL DEFAULT '',
+    at      REAL NOT NULL,
+    PRIMARY KEY (job_id, worker)
+);
 """
 
 
@@ -174,24 +182,60 @@ class JobBoard:
         )
         return {"job_id": format_job_id(int(cursor.lastrowid or 0))}
 
-    def next_job(self, request: Mapping[str, Any]) -> Dict[str, Any]:
-        """Claims the next job for ``worker``, or returns the one it already holds."""
+    def request_job(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        """Claims the next job of one of ``kinds`` for ``worker``, skipping jobs it
+        has refused, or returns the job it already holds (whatever its kind)."""
         worker = _text(request, "worker", required=True)
+        kinds = self._kinds(request)
         held = self.db.execute(
             "SELECT * FROM jobs WHERE state = ? AND worker = ? ORDER BY id LIMIT 1", (CLAIMED, worker)
         ).fetchone()
         if held is not None:
             return {"available": True, "job": self._job(held)}
-        queued = self.db.execute("SELECT * FROM jobs WHERE state = ?", (QUEUED,)).fetchall()
+        queued = self.db.execute(
+            "SELECT * FROM jobs WHERE state = ? AND kind IN (%s)"
+            " AND id NOT IN (SELECT job_id FROM refusals WHERE worker = ?)" % ",".join("?" * len(kinds)),
+            (QUEUED, *kinds, worker),
+        ).fetchall()
         if not queued:
             return {"available": False}
         row = min(queued, key=lambda r: (self._priority(r["station"]), r["created_at"], r["id"]))
         now = self.clock()
         self.db.execute(
-            "UPDATE jobs SET state = ?, worker = ?, claimed_at = ?, updated_at = ? WHERE id = ? AND state = ?",
+            "UPDATE jobs SET state = ?, worker = ?, claimed_at = ?, updated_at = ?, started = 0"
+            " WHERE id = ? AND state = ?",
             (CLAIMED, worker, now, now, row["id"], QUEUED),
         )
         return {"available": True, "job": self.job(row["id"])}
+
+    def refuse_job(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        """Puts a claimed job back in the queue for other workers. Only the
+        claiming worker can refuse it, and only before anyone has patched its
+        data since the claim: after that the job has started, and the item may
+        already be on the robot. ``request_job`` never offers it to this worker again."""
+        row_id = self._job_id(request)
+        worker = _text(request, "worker", required=True)
+        row = self._row(row_id)
+        if row["state"] != CLAIMED:
+            raise BoardError("%s is %s, not claimed" % (format_job_id(row_id), row["state"]))
+        if row["worker"] != worker:
+            raise BoardError(
+                "%s is claimed by %r; only that worker can refuse it" % (format_job_id(row_id), row["worker"])
+            )
+        if row["started"]:
+            raise BoardError(
+                "%s has started: its data changed after the claim. Finish it as failed instead" % format_job_id(row_id)
+            )
+        now = self.clock()
+        self.db.execute(
+            "INSERT OR REPLACE INTO refusals (job_id, worker, reason, at) VALUES (?, ?, ?, ?)",
+            (row_id, worker, _text(request, "reason"), now),
+        )
+        self.db.execute(
+            "UPDATE jobs SET state = ?, worker = '', claimed_at = NULL, updated_at = ? WHERE id = ?",
+            (QUEUED, now, row_id),
+        )
+        return {"ok": True}
 
     def get_job(self, request: Mapping[str, Any]) -> Dict[str, Any]:
         return {"job": self.job(self._job_id(request))}
@@ -208,7 +252,10 @@ class JobBoard:
         if row["state"] not in OPEN_STATES:
             raise BoardError("%s is %s; its data can no longer change" % (format_job_id(row_id), row["state"]))
         data = merge_patch(json.loads(row["data"]), patch)
-        self.db.execute("UPDATE jobs SET data = ?, updated_at = ? WHERE id = ?", (_dump(data), self.clock(), row_id))
+        self.db.execute(
+            "UPDATE jobs SET data = ?, updated_at = ?, started = started OR ? WHERE id = ?",
+            (_dump(data), self.clock(), row["state"] == CLAIMED, row_id),
+        )
         return {"ok": True, "data": data}
 
     def finish_job(self, request: Mapping[str, Any]) -> Dict[str, Any]:
@@ -305,6 +352,15 @@ class JobBoard:
         except ValueError:
             return len(self.station_priority)
 
+    def _kinds(self, request: Mapping[str, Any]) -> List[str]:
+        kinds = request.get("kinds")
+        if not isinstance(kinds, (list, tuple)) or not kinds or not all(isinstance(k, str) for k in kinds):
+            raise BoardError("'kinds' is required: the job kinds this worker can do, as a list of strings")
+        unknown = [k for k in kinds if k not in self.kinds]
+        if unknown:
+            raise BoardError("kinds %s are not among the configured kinds %s" % (unknown, self.kinds))
+        return list(kinds)
+
     def _job_id(self, request: Mapping[str, Any]) -> int:
         if request.get("job_id") is None:
             raise BoardError("'job_id' is required")
@@ -338,8 +394,13 @@ class JobBoard:
         for key in ("claimed_at", "finished_at"):
             if row[key] is not None:
                 job[key] = row[key]
+        job["refusals"] = [
+            {"worker": r["worker"], "reason": r["reason"], "at": r["at"]}
+            for r in self.db.execute("SELECT * FROM refusals WHERE job_id = ? ORDER BY at", (row["id"],))
+        ]
         if row["state"] == CLAIMED:
             job["stale"] = self.is_stale(row["worker"])
+            job["started"] = bool(row["started"])
         return job
 
     def _worker(self, worker: str) -> Dict[str, Any]:

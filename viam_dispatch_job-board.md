@@ -1,7 +1,7 @@
 # Model viam:dispatch:job-board
 
 A job board for office robots. Stations (Cappuccina, package-buddy, …) post
-jobs; a robot's routine claims them one at a time with `next_job`; and both
+jobs; a robot's routine claims them one at a time with `request_job`; and both
 sides read and patch the job's free-form `data` until the robot finishes it. Every machine involved needs one remote, to the machine running
 this service, instead of one to every machine it works with.
 
@@ -24,7 +24,7 @@ robot's routine, and each station decides how it loads the robot.
 | Name | Type | Inclusion | Description |
 | --- | --- | --- | --- |
 | `kinds` | list of strings | Required | The job kinds the board accepts. A robot's routine runs the mode named by a job's kind, so list only kinds the routine has a mode for; `post_job` refuses any other. |
-| `station_priority` | list of strings | Optional | Stations in priority order, highest first. `next_job` hands out the oldest queued job from the highest-priority station. Stations not listed come after the listed ones. Default: none, so oldest first. |
+| `station_priority` | list of strings | Optional | Stations in priority order, highest first. `request_job` hands out the oldest queued job from the highest-priority station. Stations not listed come after the listed ones. Default: none, so oldest first. |
 | `heartbeat_stale_sec` | number | Optional | A worker whose last heartbeat is older than this is stale, and so is any job it holds. Default `60`. |
 | `store` | string | Optional | Path of the SQLite file that holds the jobs. Default `jobs.sqlite` in the module's data directory (`$VIAM_MODULE_DATA`), which survives module upgrades. `":memory:"` keeps jobs in memory only, so they are lost when the module restarts. The job format is still changing and stores are not migrated, so use `":memory:"` for now, or delete the file after an upgrade. |
 
@@ -43,12 +43,15 @@ The service has no dependencies.
 | `reason` | Whoever finished or canceled it | Why |
 | `created_at`, `updated_at` | Board | Unix times. `updated_at` moves on every change: claim, data patch, finish, cancel. |
 | `claimed_at`, `finished_at` | Board | Unix times, each present once it has happened |
+| `refusals` | Board | Every worker that refused the job: `[{"worker", "reason", "at"}]` |
 | `stale` | Board | Claimed jobs only: the worker's heartbeat is missing or older than `heartbeat_stale_sec` |
+| `started` | Board | Claimed jobs only: someone has patched the job's data since it was claimed, so it can no longer be refused |
 
 **State rules.** These are the only rules the board enforces.
 
-- A job starts `queued`. Only `next_job` moves it to `claimed`.
+- A job starts `queued`. Only `request_job` moves it to `claimed`.
 - Only the worker that claimed a job can finish it, as `done` or `failed`.
+- Only the worker that claimed a job can refuse it, which puts it back to `queued`, and only before it has started: before anyone patches its data after the claim. A started job may already have its item on the robot, so it is finished as `failed` instead. A worker is never offered a job it refused.
 - A `queued` or `claimed` job can be canceled.
 - `done`, `failed` and `canceled` are final, and so is the data of a job in one of them.
 
@@ -82,7 +85,8 @@ refused call returns an error.
 | Call | Caller | Fields | Reply |
 | --- | --- | --- | --- |
 | `post_job` | Station | `kind`, `station` (required); `data`. Any other field is refused: put it in `data`. | `{"job_id": "j-0001"}` |
-| `next_job` | Robot | `worker` | `{"available": true, "job": {...}}`, or `{"available": false}`. A worker that already holds a claimed job gets that job again, so a routine that restarts mid-job picks up where it was. |
+| `request_job` | Robot | `worker`, `kinds`: the job kinds this worker can do, all among the configured `kinds` | Claims the next queued job of one of `kinds` that the worker has not refused: `{"available": true, "job": {...}}`, or `{"available": false}`. A worker that already holds a claimed job gets that job again, whatever its kind, so a routine that restarts mid-job picks up where it was. |
+| `refuse_job` | The claiming robot | `job_id`, `worker`; `reason` | `{"ok": true}`. The job goes back to `queued` for other workers. Refused once it has started. |
 | `get_job` | Anyone | `job_id` | `{"job": {...}}` |
 | `update_data` | Station or robot | `job_id`, `data`: a [JSON merge patch](https://www.rfc-editor.org/rfc/rfc7386) applied to the job's data. Each key replaces the one there, an object merges into an object, and null removes the key. Only while the job is `queued` or `claimed`. | `{"ok": true, "data": {...}}`, the job's data after the patch |
 | `finish_job` | The claiming robot | `job_id`, `worker`, `state` (`done` or `failed`); `reason` | `{"ok": true}` |
@@ -109,7 +113,7 @@ stale) until its next one.
 
 ## Using it from a routine
 
-Point the routine's heartbeat at the board, wait on `next_job`, and branch
+Point the routine's heartbeat at the board, wait on `request_job`, and branch
 on the job's kind:
 
 ```json
@@ -118,7 +122,7 @@ on the job's kind:
 "modes": {
   "wait_for_job": {
     "steps": [
-      {"until": {"resource": "dispatch", "method": "DoCommand", "request": {"next_job": {"worker": "tracer2a"}},
+      {"until": {"resource": "dispatch", "method": "DoCommand", "request": {"request_job": {"worker": "tracer2a", "kinds": ["coffee", "package"]}},
                  "every": "10s", "when": "result.available"},
        "then": "{{result.job.kind}}", "pass": {"job": "{{result.job}}"}}
     ]
@@ -135,6 +139,13 @@ on the job's kind:
 
 Later steps wait on the handoff with `get_job` and
 `"when": "result.job.data.handoff == handed_over"`.
+
+A mode can check a job before starting it, and refuse it if the robot can't
+do it. For example, ask navigation whether `job.data.dropoff` is reachable,
+and on `result.feasible == false` send
+`{"refuse_job": {"job_id": "{{job.job_id}}", "worker": "tracer2a", "reason": "dropoff unreachable"}}`
+and go back to `wait_for_job`. The check has to come before the first
+`update_data`.
 
 ## Trying it from the CLI
 

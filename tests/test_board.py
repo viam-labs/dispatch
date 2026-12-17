@@ -38,7 +38,7 @@ def post(board, clock, kind="package", station="package-buddy", data=None):
 
 
 def claim(board, worker="tracer2a"):
-    return board.next_job({"worker": worker})
+    return board.request_job({"worker": worker, "kinds": ["coffee", "package"]})
 
 
 # -- posting ---------------------------------------------------------------
@@ -53,7 +53,18 @@ def test_a_posted_job_is_queued_with_what_the_station_sent(board, clock):
     assert job["station"] == "package-buddy"
     assert job["data"] == {**DATA, "order_id": "c-881"}
     assert job["worker"] == ""
-    assert set(job) == {"job_id", "kind", "station", "data", "state", "worker", "reason", "created_at", "updated_at"}
+    assert set(job) == {
+        "job_id",
+        "kind",
+        "station",
+        "data",
+        "state",
+        "worker",
+        "reason",
+        "created_at",
+        "updated_at",
+        "refusals",
+    }
 
 
 def test_post_refuses_fields_outside_data(board):
@@ -103,7 +114,7 @@ def test_nothing_queued_means_nothing_available(board):
     assert claim(board) == {"available": False}
 
 
-def test_next_job_claims_it_for_the_worker(board, clock):
+def test_request_job_claims_it_for_the_worker(board, clock):
     job_id = post(board, clock)
     reply = claim(board)
     assert reply["available"] is True
@@ -161,6 +172,111 @@ def test_a_job_canceled_while_claimed_frees_the_worker(board, clock):
     claim(board)
     board.cancel_job({"job_id": first, "reason": "changed my mind"})
     assert claim(board)["job"]["job_id"] == second
+
+
+# -- kinds -----------------------------------------------------------------
+
+
+def test_request_job_offers_only_the_kinds_asked_for(board, clock):
+    package = post(board, clock, kind="package", station="package-buddy")
+    coffee = post(board, clock, kind="coffee", station="cappuccina")
+    assert board.request_job({"worker": "tracer2a", "kinds": ["package"]})["job"]["job_id"] == package
+    assert board.request_job({"worker": "g2-1", "kinds": ["coffee"]})["job"]["job_id"] == coffee
+    assert board.request_job({"worker": "g2-2", "kinds": ["package", "coffee"]}) == {"available": False}
+
+
+@pytest.mark.parametrize("kinds", [None, [], "package", ["package", 3]])
+def test_request_job_needs_a_list_of_kinds(board, kinds):
+    with pytest.raises(BoardError, match="kinds"):
+        board.request_job({"worker": "tracer2a", "kinds": kinds})
+
+
+def test_request_job_refuses_kinds_not_in_config(board):
+    with pytest.raises(BoardError, match="laundry"):
+        board.request_job({"worker": "tracer2a", "kinds": ["package", "laundry"]})
+
+
+def test_a_held_job_comes_back_whatever_kinds_are_asked_for(board, clock):
+    coffee = post(board, clock, kind="coffee", station="cappuccina")
+    claim(board)
+    assert board.request_job({"worker": "tracer2a", "kinds": ["package"]})["job"]["job_id"] == coffee
+
+
+# -- refusing --------------------------------------------------------------
+
+
+def test_a_refused_job_goes_back_to_the_queue_for_other_workers(board, clock):
+    job_id = post(board, clock)
+    claim(board, "tracer2a")
+    clock.advance(1)
+    assert board.refuse_job({"job_id": job_id, "worker": "tracer2a", "reason": "dropoff unreachable"}) == {"ok": True}
+    job = board.get_job({"job_id": job_id})["job"]
+    assert job["state"] == "queued"
+    assert job["worker"] == "" and "claimed_at" not in job
+    assert job["refusals"] == [{"worker": "tracer2a", "reason": "dropoff unreachable", "at": clock()}]
+    assert claim(board, "tracer2b")["job"]["job_id"] == job_id
+
+
+def test_a_worker_is_never_offered_a_job_it_refused(board, clock):
+    refused = post(board, clock)
+    other = post(board, clock)
+    claim(board)
+    board.refuse_job({"job_id": refused, "worker": "tracer2a"})
+    assert claim(board)["job"]["job_id"] == other
+    board.finish_job({"job_id": other, "state": "done", "worker": "tracer2a"})
+    assert claim(board) == {"available": False}
+
+
+def test_a_job_refused_by_everyone_stays_queued_and_shows_who_refused(board, clock):
+    job_id = post(board, clock)
+    for worker in ("tracer2a", "tracer2b"):
+        claim(board, worker)
+        board.refuse_job({"job_id": job_id, "worker": worker})
+    job = board.get_job({"job_id": job_id})["job"]
+    assert job["state"] == "queued"
+    assert [r["worker"] for r in job["refusals"]] == ["tracer2a", "tracer2b"]
+    board.cancel_job({"job_id": job_id, "reason": "no robot can do it"})
+    assert board.get_job({"job_id": job_id})["job"]["state"] == "canceled"
+
+
+def test_only_the_claiming_worker_can_refuse(board, clock):
+    job_id = post(board, clock)
+    claim(board, "tracer2a")
+    with pytest.raises(BoardError, match="only that worker"):
+        board.refuse_job({"job_id": job_id, "worker": "tracer2b"})
+
+
+def test_a_queued_job_cannot_be_refused(board, clock):
+    job_id = post(board, clock)
+    with pytest.raises(BoardError, match="not claimed"):
+        board.refuse_job({"job_id": job_id, "worker": "tracer2a"})
+
+
+def test_a_started_job_cannot_be_refused(board, clock):
+    job_id = post(board, clock)
+    claim(board)
+    assert board.get_job({"job_id": job_id})["job"]["started"] is False
+    board.update_data({"job_id": job_id, "data": {"handoff": "at_pickup"}})
+    assert board.get_job({"job_id": job_id})["job"]["started"] is True
+    with pytest.raises(BoardError, match="has started"):
+        board.refuse_job({"job_id": job_id, "worker": "tracer2a"})
+    assert board.get_job({"job_id": job_id})["job"]["state"] == "claimed"
+
+
+def test_data_patched_while_queued_does_not_count_as_started(board, clock):
+    job_id = post(board, clock)
+    board.update_data({"job_id": job_id, "data": {"dropoff": "front-desk"}})
+    claim(board)
+    assert board.get_job({"job_id": job_id})["job"]["started"] is False
+    board.refuse_job({"job_id": job_id, "worker": "tracer2a"})
+
+
+def test_a_reclaimed_job_starts_fresh(board, clock):
+    job_id = post(board, clock)
+    claim(board, "tracer2a")
+    board.refuse_job({"job_id": job_id, "worker": "tracer2a"})
+    claim(board, "tracer2b")
+    assert board.get_job({"job_id": job_id})["job"]["started"] is False
 
 
 # -- data ----------------------------------------------------------------
@@ -372,13 +488,13 @@ def test_jobs_survive_a_restart_and_heartbeats_do_not(tmp_path, clock):
     path = str(tmp_path / "data" / "jobs.sqlite")
     first = JobBoard(path, kinds=["package"], clock=clock)
     job_id = first.post_job({"kind": "package", "station": "package-buddy"})["job_id"]
-    first.next_job({"worker": "tracer2a"})
+    first.request_job({"worker": "tracer2a", "kinds": ["package"]})
     first.update_data({"job_id": job_id, "data": {"handoff": "at_pickup"}})
     first.heartbeat({"worker": "tracer2a", "mode": "package_load"})
     first.close()
 
     second = JobBoard(path, kinds=["package"], clock=clock)
-    job = second.next_job({"worker": "tracer2a"})["job"]
+    job = second.request_job({"worker": "tracer2a", "kinds": ["package"]})["job"]
     assert job["job_id"] == job_id, "a routine that restarts mid-job picks up where it was"
     assert job["data"] == {"handoff": "at_pickup"}
     assert second.get_worker({"worker": "tracer2a"})["known"] is False

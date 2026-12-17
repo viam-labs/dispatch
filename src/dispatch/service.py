@@ -29,7 +29,7 @@ from .settings import Settings
 LOGGER = getLogger(__name__)
 
 # Calls that change something are logged; reads and heartbeats are not.
-WRITES = ("post_job", "next_job", "update_data", "finish_job", "cancel_job")
+WRITES = ("post_job", "request_job", "refuse_job", "update_data", "finish_job", "cancel_job")
 READS = ("get_job", "list_jobs", "heartbeat", "get_worker", "status")
 CALLS = WRITES + READS
 
@@ -106,7 +106,8 @@ class JobBoardService(Generic, EasyResource):
             raise BoardError("%r takes an object of fields" % name)
         handlers: Dict[str, Callable[[Mapping[str, Any]], Dict[str, Any]]] = {
             "post_job": self.board.post_job,
-            "next_job": self.board.next_job,
+            "request_job": self.board.request_job,
+            "refuse_job": self.board.refuse_job,
             "get_job": self.board.get_job,
             "update_data": self.board.update_data,
             "finish_job": self.board.finish_job,
@@ -122,7 +123,7 @@ class JobBoardService(Generic, EasyResource):
             if name in WRITES:
                 LOGGER.warning("%s refused: %s (request %s)", name, err, dict(request))
             raise
-        if name in WRITES and not (name == "next_job" and not reply.get("available")):
+        if name in WRITES and not (name == "request_job" and not reply.get("available")):
             comment = command.get("comment")
             LOGGER.info("%s %s -> %s%s", name, dict(request), _summary(reply), " (%s)" % comment if comment else "")
         return reply

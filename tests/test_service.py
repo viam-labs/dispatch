@@ -64,7 +64,7 @@ async def test_a_package_job_from_post_to_done(service):
     )["job_id"]
     await call(service, {"heartbeat": {"worker": "tracer2a", "mode": "wait_for_job", "state": "running"}})
 
-    claimed = await call(service, {"next_job": {"worker": "tracer2a"}})
+    claimed = await call(service, {"request_job": {"worker": "tracer2a", "kinds": ["package"]}})
     assert claimed["available"] is True
     assert claimed["job"]["job_id"] == job_id
     assert claimed["job"]["data"]["slot"] == 3
@@ -76,7 +76,7 @@ async def test_a_package_job_from_post_to_done(service):
 
     await call(service, {"finish_job": {"job_id": job_id, "state": "done", "worker": "tracer2a"}})
     assert (await call(service, {"get_job": {"job_id": job_id}}))["job"]["state"] == "done"
-    assert (await call(service, {"next_job": {"worker": "tracer2a"}})) == {"available": False}
+    assert (await call(service, {"request_job": {"worker": "tracer2a", "kinds": ["package"]}})) == {"available": False}
 
     status = await call(service, {"status": {}})
     assert status["jobs"]["done"] == 1
