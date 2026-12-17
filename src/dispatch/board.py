@@ -1,9 +1,11 @@
 """The job board: jobs, their state rules, and the workers' heartbeats.
 
 Stations post jobs, a worker (a robot's routine) claims them one at a time
-with ``next_job``, and both sides trade a free-form ``handoff`` string
-through the job until the worker finishes it. The board enforces only the
-job's state; it never reads ``kind``, ``data`` or ``handoff``.
+with ``next_job``, and both sides read and patch the job's free-form
+``data`` until the worker finishes it. The board enforces only the job's
+state; it never reads ``kind`` or ``data``. Where to load, where to deliver,
+who it is for and how the handoff is going are all keys in ``data``, agreed
+between a station and the routine.
 
 Jobs live in SQLite so they survive a restart. Heartbeats are kept in
 memory: they arrive every few seconds, and after a restart a worker is
@@ -34,22 +36,20 @@ OPEN_STATES = (QUEUED, CLAIMED)
 
 LIST_LIMIT_DEFAULT = 100
 
+POST_FIELDS = ("kind", "station", "data")
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     kind        TEXT NOT NULL,
     station     TEXT NOT NULL,
-    pickup      TEXT NOT NULL DEFAULT '',
-    dropoff     TEXT NOT NULL DEFAULT '',
-    for_name    TEXT NOT NULL DEFAULT '',
     data        TEXT NOT NULL DEFAULT '{}',
     state       TEXT NOT NULL,
-    handoff     TEXT NOT NULL DEFAULT '',
     worker      TEXT NOT NULL DEFAULT '',
     reason      TEXT NOT NULL DEFAULT '',
     created_at  REAL NOT NULL,
+    updated_at  REAL NOT NULL,
     claimed_at  REAL,
-    handoff_at  REAL,
     finished_at REAL
 );
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs (state);
@@ -86,6 +86,23 @@ def parse_job_id(job_id: Any) -> int:
     if value <= 0:
         raise BoardError("job_id %r is not a job id like 'j-0012'" % (job_id,))
     return value
+
+
+def merge_patch(target: Any, patch: Any) -> Any:
+    """RFC 7386 JSON merge patch: ``patch`` applied to ``target``, as a new value."""
+    if not isinstance(patch, Mapping):
+        return patch
+    result = dict(target) if isinstance(target, Mapping) else {}
+    for key, value in patch.items():
+        if value is None:
+            result.pop(key, None)
+        else:
+            result[key] = merge_patch(result.get(key), value)
+    return result
+
+
+def _dump(data: Mapping[str, Any]) -> str:
+    return json.dumps(data, sort_keys=True)
 
 
 def _text(request: Mapping[str, Any], key: str, *, required: bool = False) -> str:
@@ -142,24 +159,18 @@ class JobBoard:
         if kind not in self.kinds:
             raise BoardError("kind %r is not one of the configured kinds %s" % (kind, self.kinds))
         station = _text(request, "station", required=True)
+        unknown = sorted(key for key in request if key not in POST_FIELDS)
+        if unknown:
+            raise BoardError("post_job takes only %s; put %s in 'data'" % (list(POST_FIELDS), unknown))
         data = request.get("data")
         if data is None:
             data = {}
         if not isinstance(data, Mapping):
             raise BoardError("'data' must be an object")
+        now = self.clock()
         cursor = self.db.execute(
-            "INSERT INTO jobs (kind, station, pickup, dropoff, for_name, data, state, created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                kind,
-                station,
-                _text(request, "pickup"),
-                _text(request, "dropoff"),
-                _text(request, "for"),
-                json.dumps(dict(data), sort_keys=True),
-                QUEUED,
-                self.clock(),
-            ),
+            "INSERT INTO jobs (kind, station, data, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (kind, station, _dump(merge_patch({}, data)), QUEUED, now, now),
         )
         return {"job_id": format_job_id(int(cursor.lastrowid or 0))}
 
@@ -175,25 +186,30 @@ class JobBoard:
         if not queued:
             return {"available": False}
         row = min(queued, key=lambda r: (self._priority(r["station"]), r["created_at"], r["id"]))
+        now = self.clock()
         self.db.execute(
-            "UPDATE jobs SET state = ?, worker = ?, claimed_at = ? WHERE id = ? AND state = ?",
-            (CLAIMED, worker, self.clock(), row["id"], QUEUED),
+            "UPDATE jobs SET state = ?, worker = ?, claimed_at = ?, updated_at = ? WHERE id = ? AND state = ?",
+            (CLAIMED, worker, now, now, row["id"], QUEUED),
         )
         return {"available": True, "job": self.job(row["id"])}
 
     def get_job(self, request: Mapping[str, Any]) -> Dict[str, Any]:
         return {"job": self.job(self._job_id(request))}
 
-    def set_handoff(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+    def update_data(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        """Applies ``data`` to the job's data as a JSON merge patch (RFC 7386):
+        each key replaces the one there, an object merges into an object, and
+        null removes the key. Allowed while the job is queued or claimed."""
         row_id = self._job_id(request)
-        handoff = _text(request, "handoff", required=True)
+        patch = request.get("data")
+        if not isinstance(patch, Mapping):
+            raise BoardError("'data' is required: an object of keys to set, or null to remove")
         row = self._row(row_id)
-        if row["state"] != CLAIMED:
-            raise BoardError(
-                "%s is %s; a handoff can be written only while a job is claimed" % (format_job_id(row_id), row["state"])
-            )
-        self.db.execute("UPDATE jobs SET handoff = ?, handoff_at = ? WHERE id = ?", (handoff, self.clock(), row_id))
-        return {"ok": True}
+        if row["state"] not in OPEN_STATES:
+            raise BoardError("%s is %s; its data can no longer change" % (format_job_id(row_id), row["state"]))
+        data = merge_patch(json.loads(row["data"]), patch)
+        self.db.execute("UPDATE jobs SET data = ?, updated_at = ? WHERE id = ?", (_dump(data), self.clock(), row_id))
+        return {"ok": True, "data": data}
 
     def finish_job(self, request: Mapping[str, Any]) -> Dict[str, Any]:
         row_id = self._job_id(request)
@@ -301,9 +317,10 @@ class JobBoard:
         return row
 
     def _close(self, row_id: int, state: str, reason: str) -> None:
+        now = self.clock()
         self.db.execute(
-            "UPDATE jobs SET state = ?, reason = ?, finished_at = ? WHERE id = ?",
-            (state, reason, self.clock(), row_id),
+            "UPDATE jobs SET state = ?, reason = ?, finished_at = ?, updated_at = ? WHERE id = ?",
+            (state, reason, now, now, row_id),
         )
 
     def _job(self, row: sqlite3.Row) -> Dict[str, Any]:
@@ -311,17 +328,14 @@ class JobBoard:
             "job_id": format_job_id(row["id"]),
             "kind": row["kind"],
             "station": row["station"],
-            "pickup": row["pickup"],
-            "dropoff": row["dropoff"],
-            "for": row["for_name"],
             "data": json.loads(row["data"]),
             "state": row["state"],
-            "handoff": row["handoff"],
             "worker": row["worker"],
             "reason": row["reason"],
             "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
         }
-        for key in ("claimed_at", "handoff_at", "finished_at"):
+        for key in ("claimed_at", "finished_at"):
             if row[key] is not None:
                 job[key] = row[key]
         if row["state"] == CLAIMED:

@@ -9,7 +9,7 @@ attribute and call; read those rather than guessing.
 A job board. It enforces a job's state (`queued → claimed → done | failed`,
 or `canceled`) and nothing else. Keep it that way:
 
-- It never interprets a job's `kind`, `data` or `handoff`. Workflow belongs
+- It never interprets a job's `kind` or `data`. Workflow belongs
   in the robot's routine; how a station loads a robot belongs to the station.
 - It makes no outbound calls, has no dependencies and commands no motion.
 - It does not requeue a stale job on its own: the item may already be on the

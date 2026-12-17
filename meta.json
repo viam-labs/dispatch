@@ -3,7 +3,7 @@
   "module_id": "viam:dispatch",
   "visibility": "private",
   "url": "https://github.com/viam-labs/dispatch",
-  "description": "A job board for office robots: stations post jobs, robots claim them one at a time, and both trade a handoff status through it",
+  "description": "A job board for office robots: stations post jobs, robots claim them one at a time, and both share the job's free-form data through it",
   "models": [
     {
       "api": "rdk:service:generic",

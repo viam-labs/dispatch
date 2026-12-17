@@ -1,8 +1,8 @@
 # Module dispatch
 
 A Viam module that coordinates office robots through a job board. Stations
-post jobs, robots claim them one at a time, and both sides trade a handoff
-status through the job. The board knows no workflow: the steps live in each
+post jobs, robots claim them one at a time, and both sides read and patch
+the job's free-form data. The board knows no workflow: the steps live in each
 robot's routine (for example a
 [`viam-labs:service:routine`](https://app.viam.com/module/viam-labs/routine)),
 and each station decides how it loads the robot.
@@ -11,7 +11,7 @@ and each station decides how it loads the robot.
 
 - [`viam:dispatch:job-board`](viam_dispatch_job-board.md) — a
   generic service whose DoCommands are the board's calls (`post_job`,
-  `next_job`, `set_handoff`, `finish_job`, …). The
+  `next_job`, `update_data`, `finish_job`, …). The
   [model documentation](viam_dispatch_job-board.md) is the reference
   for every config attribute and call.
 

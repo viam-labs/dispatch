@@ -56,10 +56,7 @@ async def test_a_package_job_from_post_to_done(service):
                 "post_job": {
                     "kind": "package",
                     "station": "package-buddy",
-                    "pickup": "package-pickup",
-                    "dropoff": "cecily.munn",
-                    "for": "Cecily",
-                    "data": {"slot": 3},
+                    "data": {"pickup": "package-pickup", "dropoff": "cecily.munn", "for": "Cecily", "slot": 3},
                 },
                 "comment": "demo package",
             },
@@ -70,11 +67,12 @@ async def test_a_package_job_from_post_to_done(service):
     claimed = await call(service, {"next_job": {"worker": "tracer2a"}})
     assert claimed["available"] is True
     assert claimed["job"]["job_id"] == job_id
-    assert claimed["job"]["data"] == {"slot": 3}
+    assert claimed["job"]["data"]["slot"] == 3
 
     for handoff in ("at_pickup", "handed_over", "at_dropoff", "taken"):
-        assert await call(service, {"set_handoff": {"job_id": job_id, "handoff": handoff}}) == {"ok": True}
-    assert (await call(service, {"get_job": {"job_id": job_id}}))["job"]["handoff"] == "taken"
+        reply = await call(service, {"update_data": {"job_id": job_id, "data": {"handoff": handoff}}})
+        assert reply["data"]["handoff"] == handoff
+    assert (await call(service, {"get_job": {"job_id": job_id}}))["job"]["data"]["handoff"] == "taken"
 
     await call(service, {"finish_job": {"job_id": job_id, "state": "done", "worker": "tracer2a"}})
     assert (await call(service, {"get_job": {"job_id": job_id}}))["job"]["state"] == "done"

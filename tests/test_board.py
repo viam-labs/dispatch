@@ -28,10 +28,12 @@ def board(clock):
     b.close()
 
 
-def post(board, clock, kind="package", station="package-buddy", **fields):
+DATA = {"pickup": "package-pickup", "dropoff": "cecily.munn", "for": "Cecily"}
+
+
+def post(board, clock, kind="package", station="package-buddy", data=None):
     clock.advance(1)
-    request = {"kind": kind, "station": station, "pickup": "package-pickup", "dropoff": "cecily.munn", "for": "Cecily"}
-    request.update(fields)
+    request = {"kind": kind, "station": station, "data": DATA if data is None else data}
     return board.post_job(request)["job_id"]
 
 
@@ -43,16 +45,20 @@ def claim(board, worker="tracer2a"):
 
 
 def test_a_posted_job_is_queued_with_what_the_station_sent(board, clock):
-    job_id = post(board, clock, data={"order_id": "c-881"})
+    job_id = post(board, clock, data={**DATA, "order_id": "c-881"})
     job = board.get_job({"job_id": job_id})["job"]
     assert job_id == "j-0001"
     assert job["state"] == "queued"
     assert job["kind"] == "package"
-    assert job["pickup"] == "package-pickup"
-    assert job["dropoff"] == "cecily.munn"
-    assert job["for"] == "Cecily"
-    assert job["data"] == {"order_id": "c-881"}
-    assert job["handoff"] == "" and job["worker"] == ""
+    assert job["station"] == "package-buddy"
+    assert job["data"] == {**DATA, "order_id": "c-881"}
+    assert job["worker"] == ""
+    assert set(job) == {"job_id", "kind", "station", "data", "state", "worker", "reason", "created_at", "updated_at"}
+
+
+def test_post_refuses_fields_outside_data(board):
+    with pytest.raises(BoardError, match="put \\['dropoff'\\] in 'data'"):
+        board.post_job({"kind": "package", "station": "package-buddy", "dropoff": "cecily.munn"})
 
 
 def test_a_kind_not_in_config_is_refused(board, clock):
@@ -157,41 +163,68 @@ def test_a_job_canceled_while_claimed_frees_the_worker(board, clock):
     assert claim(board)["job"]["job_id"] == second
 
 
-# -- handoff ---------------------------------------------------------------
+# -- data ----------------------------------------------------------------
 
 
-def test_the_handoff_is_stored_as_is(board, clock):
+def test_update_data_patches_the_data(board, clock):
     job_id = post(board, clock)
     claim(board)
-    board.set_handoff({"job_id": job_id, "handoff": "at_pickup"})
-    assert board.get_job({"job_id": job_id})["job"]["handoff"] == "at_pickup"
-    board.set_handoff({"job_id": job_id, "handoff": "anything a station likes"})
-    assert board.get_job({"job_id": job_id})["job"]["handoff"] == "anything a station likes"
+    reply = board.update_data({"job_id": job_id, "data": {"handoff": "at_pickup"}})
+    assert reply == {"ok": True, "data": {**DATA, "handoff": "at_pickup"}}
+    board.update_data({"job_id": job_id, "data": {"handoff": "anything a station likes"}})
+    assert board.get_job({"job_id": job_id})["job"]["data"]["handoff"] == "anything a station likes"
 
 
-def test_a_handoff_cannot_be_written_before_the_job_is_claimed(board, clock):
+def test_update_data_is_a_json_merge_patch(board, clock):
+    job_id = post(board, clock, data={"keep": 1, "drop": 2, "nested": {"a": 1, "b": 2}})
+    data = board.update_data({"job_id": job_id, "data": {"drop": None, "nested": {"b": None, "c": 3}, "new": [1, 2]}})[
+        "data"
+    ]
+    assert data == {"keep": 1, "nested": {"a": 1, "c": 3}, "new": [1, 2]}
+
+
+def test_post_drops_null_keys(board, clock):
+    job_id = post(board, clock, data={"a": 1, "b": None})
+    assert board.get_job({"job_id": job_id})["job"]["data"] == {"a": 1}
+
+
+def test_data_can_change_while_queued(board, clock):
     job_id = post(board, clock)
-    with pytest.raises(BoardError, match="only while a job is claimed"):
-        board.set_handoff({"job_id": job_id, "handoff": "at_pickup"})
+    board.update_data({"job_id": job_id, "data": {"dropoff": "front-desk"}})
+    assert claim(board)["job"]["data"]["dropoff"] == "front-desk"
 
 
 @pytest.mark.parametrize("final", ["done", "failed", "canceled"])
-def test_a_handoff_cannot_be_written_after_the_job_ends(board, clock, final):
+def test_data_cannot_change_after_the_job_ends(board, clock, final):
     job_id = post(board, clock)
     claim(board)
     if final == "canceled":
         board.cancel_job({"job_id": job_id})
     else:
         board.finish_job({"job_id": job_id, "state": final, "worker": "tracer2a"})
-    with pytest.raises(BoardError, match="only while a job is claimed"):
-        board.set_handoff({"job_id": job_id, "handoff": "taken"})
+    with pytest.raises(BoardError, match="can no longer change"):
+        board.update_data({"job_id": job_id, "data": {"handoff": "taken"}})
 
 
-def test_an_empty_handoff_is_refused(board, clock):
+@pytest.mark.parametrize("patch", [None, "taken", ["taken"]])
+def test_update_data_needs_an_object(board, clock, patch):
     job_id = post(board, clock)
-    claim(board)
-    with pytest.raises(BoardError, match="handoff"):
-        board.set_handoff({"job_id": job_id, "handoff": "  "})
+    with pytest.raises(BoardError, match="data"):
+        board.update_data({"job_id": job_id, "data": patch})
+
+
+def test_every_change_moves_updated_at(board, clock):
+    job_id = post(board, clock)
+    times = [board.get_job({"job_id": job_id})["job"]["updated_at"]]
+    for change in (
+        lambda: claim(board),
+        lambda: board.update_data({"job_id": job_id, "data": {"handoff": "at_pickup"}}),
+        lambda: board.finish_job({"job_id": job_id, "state": "done", "worker": "tracer2a"}),
+    ):
+        clock.advance(1)
+        change()
+        times.append(board.get_job({"job_id": job_id})["job"]["updated_at"])
+    assert times == sorted(set(times))
 
 
 # -- finishing and canceling -----------------------------------------------
@@ -340,14 +373,14 @@ def test_jobs_survive_a_restart_and_heartbeats_do_not(tmp_path, clock):
     first = JobBoard(path, kinds=["package"], clock=clock)
     job_id = first.post_job({"kind": "package", "station": "package-buddy"})["job_id"]
     first.next_job({"worker": "tracer2a"})
-    first.set_handoff({"job_id": job_id, "handoff": "at_pickup"})
+    first.update_data({"job_id": job_id, "data": {"handoff": "at_pickup"}})
     first.heartbeat({"worker": "tracer2a", "mode": "package_load"})
     first.close()
 
     second = JobBoard(path, kinds=["package"], clock=clock)
     job = second.next_job({"worker": "tracer2a"})["job"]
     assert job["job_id"] == job_id, "a routine that restarts mid-job picks up where it was"
-    assert job["handoff"] == "at_pickup"
+    assert job["data"] == {"handoff": "at_pickup"}
     assert second.get_worker({"worker": "tracer2a"})["known"] is False
     assert second.post_job({"kind": "package", "station": "package-buddy"})["job_id"] == "j-0002"
     second.close()
