@@ -68,6 +68,7 @@ class JobBoardService(Generic, EasyResource):
                 kinds=settings.kinds,
                 station_priority=settings.station_priority,
                 heartbeat_stale_sec=settings.heartbeat_stale_sec,
+                assignment_timeout_sec=settings.assignment_timeout_sec,
             )
         else:
             # Heartbeats live in memory; carry them over to the new store.
@@ -79,6 +80,7 @@ class JobBoardService(Generic, EasyResource):
                 kinds=settings.kinds,
                 station_priority=settings.station_priority,
                 heartbeat_stale_sec=settings.heartbeat_stale_sec,
+                assignment_timeout_sec=settings.assignment_timeout_sec,
             )
             self.board.heartbeats.update(heartbeats)
             LOGGER.info("job store at %s", settings.store)
@@ -142,6 +144,7 @@ class JobBoardService(Generic, EasyResource):
             "kinds": list(self.settings.kinds),
             "station_priority": list(self.settings.station_priority),
             "heartbeat_stale_sec": self.settings.heartbeat_stale_sec,
+            "assignment_timeout_sec": self.settings.assignment_timeout_sec,
             "jobs": self.board.counts(),
             "workers": self.board.workers(),
         }

@@ -8,6 +8,7 @@ from typing import Any, List, Mapping
 
 STORE_FILE = "jobs.sqlite"
 HEARTBEAT_STALE_SEC_DEFAULT = 60.0
+ASSIGNMENT_TIMEOUT_SEC_DEFAULT = 60.0
 
 
 class ConfigError(ValueError):
@@ -18,6 +19,13 @@ def default_store(env: Mapping[str, str] = os.environ) -> str:
     """viam-server gives each module a data directory that survives module
     upgrades (``VIAM_MODULE_DATA``); outside viam-server, the working directory."""
     return os.path.join(env.get("VIAM_MODULE_DATA") or ".", STORE_FILE)
+
+
+def _seconds(attributes: Mapping[str, Any], key: str, default: float) -> float:
+    value = attributes.get(key, default)
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or value <= 0:
+        raise ConfigError("%r must be a positive number" % key)
+    return float(value)
 
 
 def _names(attributes: Mapping[str, Any], key: str, *, required: bool) -> List[str]:
@@ -41,19 +49,18 @@ class Settings:
     kinds: List[str]
     station_priority: List[str]
     heartbeat_stale_sec: float
+    assignment_timeout_sec: float
     store: str
 
     @classmethod
     def parse(cls, attributes: Mapping[str, Any], env: Mapping[str, str] = os.environ) -> "Settings":
-        stale = attributes.get("heartbeat_stale_sec", HEARTBEAT_STALE_SEC_DEFAULT)
-        if not isinstance(stale, (int, float)) or isinstance(stale, bool) or stale <= 0:
-            raise ConfigError("'heartbeat_stale_sec' must be a positive number")
         store = attributes.get("store")
         if store is not None and (not isinstance(store, str) or not store.strip()):
             raise ConfigError("'store' must be a file path")
         return cls(
             kinds=_names(attributes, "kinds", required=True),
             station_priority=_names(attributes, "station_priority", required=False),
-            heartbeat_stale_sec=float(stale),
+            heartbeat_stale_sec=_seconds(attributes, "heartbeat_stale_sec", HEARTBEAT_STALE_SEC_DEFAULT),
+            assignment_timeout_sec=_seconds(attributes, "assignment_timeout_sec", ASSIGNMENT_TIMEOUT_SEC_DEFAULT),
             store=store.strip() if store else default_store(env),
         )

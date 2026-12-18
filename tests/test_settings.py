@@ -8,6 +8,7 @@ def test_only_kinds_is_required():
     assert settings.kinds == ["package"]
     assert settings.station_priority == []
     assert settings.heartbeat_stale_sec == 60
+    assert settings.assignment_timeout_sec == 60
     assert settings.store == "/data/dispatch/jobs.sqlite"
 
 
@@ -21,12 +22,14 @@ def test_every_attribute():
             "kinds": ["coffee", "package"],
             "station_priority": ["cappuccina", "package-buddy"],
             "heartbeat_stale_sec": 30,
+            "assignment_timeout_sec": 20,
             "store": "/var/lib/dispatch/jobs.sqlite",
         }
     )
     assert settings.kinds == ["coffee", "package"]
     assert settings.station_priority == ["cappuccina", "package-buddy"]
     assert settings.heartbeat_stale_sec == 30
+    assert settings.assignment_timeout_sec == 20
     assert settings.store == "/var/lib/dispatch/jobs.sqlite"
 
 
@@ -41,6 +44,8 @@ def test_every_attribute():
         {"kinds": ["package"], "station_priority": "cappuccina"},
         {"kinds": ["package"], "heartbeat_stale_sec": 0},
         {"kinds": ["package"], "heartbeat_stale_sec": True},
+        {"kinds": ["package"], "assignment_timeout_sec": 0},
+        {"kinds": ["package"], "assignment_timeout_sec": "60"},
         {"kinds": ["package"], "store": ""},
     ],
 )

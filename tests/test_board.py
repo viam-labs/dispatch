@@ -64,6 +64,7 @@ def test_a_posted_job_is_queued_with_what_the_station_sent(board, clock):
         "created_at",
         "updated_at",
         "refusals",
+        "assignment_timeouts",
     }
 
 
@@ -352,6 +353,95 @@ def test_a_reassigned_job_starts_fresh(board, clock):
     assert job["state"] == "assigned" and "started_at" not in job
 
 
+# -- assignments that time out ------------------------------------------------
+
+
+def test_an_assignment_nobody_answers_goes_back_to_the_queue(board, clock):
+    job_id = post(board, clock)
+    request(board)
+    assigned_at = clock()
+    clock.advance(60)
+    assert board.get_job({"job_id": job_id})["job"]["state"] == "assigned"
+    clock.advance(30)
+    job = board.get_job({"job_id": job_id})["job"]
+    assert job["state"] == "queued"
+    assert job["worker"] == "" and "assigned_at" not in job
+    assert job["assignment_timeouts"] == 1
+    assert job["updated_at"] == assigned_at + 60, "the time it ran out, not the time someone looked"
+
+
+def test_a_worker_that_timed_out_is_not_recorded_as_refusing(board, clock):
+    job_id = post(board, clock)
+    request(board, "tracer2a")
+    clock.advance(61)
+    assert board.get_job({"job_id": job_id})["job"]["refusals"] == []
+    again = request(board, "tracer2a")["job"]
+    assert again["job_id"] == job_id and again["state"] == "assigned"
+    assert again["assigned_at"] == clock()
+
+
+def test_a_timed_out_assignment_can_go_to_another_worker(board, clock):
+    job_id = post(board, clock)
+    request(board, "tracer2a")
+    clock.advance(61)
+    assert request(board, "tracer2b")["job"]["job_id"] == job_id
+    with pytest.raises(BoardError, match="assigned to 'tracer2b'"):
+        board.start_job({"job_id": job_id, "worker": "tracer2a"})
+
+
+@pytest.mark.parametrize("call", ["start_job", "refuse_job", "finish_job"])
+def test_a_worker_cannot_answer_an_assignment_that_timed_out(board, clock, call):
+    job_id = post(board, clock)
+    request(board)
+    clock.advance(61)
+    with pytest.raises(BoardError, match="is queued"):
+        getattr(board, call)({"job_id": job_id, "worker": "tracer2a", "state": "done"})
+    job = board.get_job({"job_id": job_id})["job"]
+    assert job["state"] == "queued" and job["refusals"] == []
+
+
+def test_a_job_in_progress_never_times_out(board, clock):
+    job_id = post(board, clock)
+    request(board)
+    clock.advance(59)
+    board.start_job({"job_id": job_id, "worker": "tracer2a"})
+    clock.advance(3600)
+    job = board.get_job({"job_id": job_id})["job"]
+    assert job["state"] == "in_progress" and job["assignment_timeouts"] == 0
+
+
+def test_asking_again_does_not_extend_an_assignment(board, clock):
+    job_id = post(board, clock)
+    request(board)
+    clock.advance(40)
+    assert request(board)["job"]["job_id"] == job_id
+    clock.advance(40)
+    assert board.get_job({"job_id": job_id})["job"]["state"] == "queued"
+
+
+def test_a_timed_out_assignment_frees_the_worker_everywhere(board, clock):
+    post(board, clock)
+    request(board)
+    clock.advance(61)
+    assert board.get_worker({"worker": "tracer2a"})["job_id"] == ""
+    assert board.counts()["queued"] == 1 and board.counts()["assigned"] == 0
+    assert [j["state"] for j in board.list_jobs({"state": "queued"})["jobs"]] == ["queued"]
+    assert "tracer2a" not in board.workers()
+
+
+def test_the_assignment_timeout_is_a_setting(clock):
+    board = JobBoard(":memory:", kinds=["package"], assignment_timeout_sec=5, clock=clock)
+    job_id = post(board, clock)
+    board.request_job({"worker": "tracer2a", "kinds": ["package"]})
+    clock.advance(6)
+    assert board.get_job({"job_id": job_id})["job"]["state"] == "queued"
+    board.configure(kinds=["package"], station_priority=[], heartbeat_stale_sec=60, assignment_timeout_sec=600)
+    board.request_job({"worker": "tracer2a", "kinds": ["package"]})
+    clock.advance(500)
+    assert board.get_job({"job_id": job_id})["job"]["state"] == "assigned"
+    board.close()
+
+
 # -- data ----------------------------------------------------------------
 
 
@@ -533,11 +623,12 @@ def test_a_held_job_goes_stale_when_its_worker_goes_quiet(board, clock):
     job_id = post(board, clock)
     board.heartbeat({"worker": "tracer2a", "mode": "package"})
     request(board)
+    board.start_job({"job_id": job_id, "worker": "tracer2a"})
     assert board.get_job({"job_id": job_id})["job"]["stale"] is False
-    clock.advance(61)
+    clock.advance(3600)
     job = board.get_job({"job_id": job_id})["job"]
     assert job["stale"] is True
-    assert job["state"] == "assigned", "a stale job is flagged, never requeued"
+    assert job["state"] == "in_progress", "a stale job in progress is flagged, never requeued"
     workers = board.list_jobs({})["workers"]
     assert workers["tracer2a"]["stale"] is True
     assert workers["tracer2a"]["job_id"] == job_id

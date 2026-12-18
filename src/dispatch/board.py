@@ -54,7 +54,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     updated_at  REAL NOT NULL,
     assigned_at REAL,
     finished_at REAL,
-    started_at  REAL
+    started_at  REAL,
+    assignment_timeouts INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs (state);
 CREATE TABLE IF NOT EXISTS refusals (
@@ -140,12 +141,14 @@ class JobBoard:
         kinds: Sequence[str],
         station_priority: Sequence[str] = (),
         heartbeat_stale_sec: float = 60.0,
+        assignment_timeout_sec: float = 60.0,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.path = path
         self.kinds = list(kinds)
         self.station_priority = list(station_priority)
         self.heartbeat_stale_sec = float(heartbeat_stale_sec)
+        self.assignment_timeout_sec = float(assignment_timeout_sec)
         self.clock = clock
         self.heartbeats: Dict[str, Heartbeat] = {}
         if path != ":memory:":
@@ -157,11 +160,19 @@ class JobBoard:
     def close(self) -> None:
         self.db.close()
 
-    def configure(self, *, kinds: Sequence[str], station_priority: Sequence[str], heartbeat_stale_sec: float) -> None:
+    def configure(
+        self,
+        *,
+        kinds: Sequence[str],
+        station_priority: Sequence[str],
+        heartbeat_stale_sec: float,
+        assignment_timeout_sec: float,
+    ) -> None:
         """Takes new settings without touching the jobs or heartbeats."""
         self.kinds = list(kinds)
         self.station_priority = list(station_priority)
         self.heartbeat_stale_sec = float(heartbeat_stale_sec)
+        self.assignment_timeout_sec = float(assignment_timeout_sec)
 
     # -- jobs ---------------------------------------------------------------
 
@@ -190,6 +201,7 @@ class JobBoard:
         has refused, or returns the job it already holds (whatever its kind)."""
         worker = _text(request, "worker", required=True)
         kinds = self._kinds(request)
+        self._expire_assignments()
         held = self.db.execute(
             "SELECT * FROM jobs WHERE state IN (?, ?) AND worker = ? ORDER BY id LIMIT 1", (*HELD_STATES, worker)
         ).fetchone()
@@ -294,6 +306,7 @@ class JobBoard:
         limit = request.get("limit", LIST_LIMIT_DEFAULT)
         if not isinstance(limit, (int, float)) or isinstance(limit, bool) or limit < 1:
             raise BoardError("'limit' must be a positive number")
+        self._expire_assignments()
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         rows = self.db.execute("SELECT * FROM jobs%s ORDER BY id DESC LIMIT ?" % where, (*args, int(limit))).fetchall()
         return {"jobs": [self._job(r) for r in rows], "workers": self.workers()}
@@ -316,10 +329,12 @@ class JobBoard:
 
     def get_worker(self, request: Mapping[str, Any]) -> Dict[str, Any]:
         worker = _text(request, "worker", required=True)
+        self._expire_assignments()
         return self._worker(worker)
 
     def workers(self) -> Dict[str, Dict[str, Any]]:
         """Every worker that has sent a heartbeat or holds a job."""
+        self._expire_assignments()
         names = set(self.heartbeats)
         names.update(
             r["worker"] for r in self.db.execute("SELECT DISTINCT worker FROM jobs WHERE state IN (?, ?)", HELD_STATES)
@@ -331,6 +346,7 @@ class JobBoard:
         return beat is None or self.clock() - beat.at > self.heartbeat_stale_sec
 
     def counts(self) -> Dict[str, int]:
+        self._expire_assignments()
         counts = {state: 0 for state in STATES}
         for row in self.db.execute("SELECT state, COUNT(*) AS n FROM jobs GROUP BY state"):
             counts[row["state"]] = row["n"]
@@ -340,6 +356,17 @@ class JobBoard:
 
     def job(self, row_id: int) -> Dict[str, Any]:
         return self._job(self._row(row_id))
+
+    def _expire_assignments(self) -> None:
+        """Requeues every job whose worker neither started nor refused it within
+        ``assignment_timeout_sec``. The worker made no decision, so it is not
+        recorded as refusing and can be assigned the job again. Nothing runs
+        between calls, so every call that reads or changes a job does this first."""
+        self.db.execute(
+            "UPDATE jobs SET state = ?, worker = '', assigned_at = NULL, updated_at = assigned_at + ?,"
+            " assignment_timeouts = assignment_timeouts + 1 WHERE state = ? AND ? - assigned_at > ?",
+            (QUEUED, self.assignment_timeout_sec, ASSIGNED, self.clock(), self.assignment_timeout_sec),
+        )
 
     def _priority(self, station: str) -> int:
         try:
@@ -375,6 +402,7 @@ class JobBoard:
         return parse_job_id(request["job_id"])
 
     def _row(self, row_id: int) -> sqlite3.Row:
+        self._expire_assignments()
         row = self.db.execute("SELECT * FROM jobs WHERE id = ?", (row_id,)).fetchone()
         if row is None:
             raise BoardError("no job %s" % format_job_id(row_id))
@@ -398,6 +426,7 @@ class JobBoard:
             "reason": row["reason"],
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
+            "assignment_timeouts": row["assignment_timeouts"],
         }
         for key in ("assigned_at", "started_at", "finished_at"):
             if row[key] is not None:

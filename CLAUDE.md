@@ -12,8 +12,9 @@ or `canceled`) and nothing else. Keep it that way:
 - It never interprets a job's `kind` or `data`. Workflow belongs
   in the robot's routine; how a station loads a robot belongs to the station.
 - It makes no outbound calls, has no dependencies and commands no motion.
-- It does not requeue a stale job on its own: the item may already be on the
-  robot.
+- It does not requeue a job `in_progress` on its own, stale or not: the item
+  may already be on the robot. Only an assignment the worker never answered
+  goes back to the queue (`assignment_timeout_sec`).
 
 A new behaviour that needs the board to understand a job is a sign it
 belongs somewhere else. Say so before building it.
