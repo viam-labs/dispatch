@@ -25,9 +25,9 @@ robot's routine, and each station decides how it loads the robot.
 | Name | Type | Inclusion | Description |
 | --- | --- | --- | --- |
 | `kinds` | list of strings | Required | The job kinds the board accepts. A robot's routine runs the mode named by a job's kind, so list only kinds the routine has a mode for; `post_job` refuses any other. |
-| `station_priority` | list of strings | Optional | Stations in priority order, highest first. `request_job` hands out the oldest queued job from the highest-priority station. Stations not listed come after the listed ones. Default: none, so oldest first. |
+| `station_priority` | list of strings | Optional | Stations in priority order, highest first. `request_job` hands out the oldest available job from the highest-priority station. Stations not listed come after the listed ones. Default: none, so oldest first. |
 | `heartbeat_stale_sec` | number | Optional | A worker whose last heartbeat is older than this is stale, and so is any job it holds. Default `60`. |
-| `assignment_timeout_sec` | number | Optional | How long a worker has to start or refuse a job it was assigned. After that the job goes back to `queued`. Default `60`. |
+| `assignment_timeout_sec` | number | Optional | How long a worker has to start or refuse a job it was assigned. After that the assignment is overdue, and `request_job` can give the job to another worker. Default `60`. |
 | `store` | string | Optional | Path of the SQLite file that holds the jobs. Default `jobs.sqlite` in the module's data directory (`$VIAM_MODULE_DATA`), which survives module upgrades. `":memory:"` keeps jobs in memory only, so they are lost when the module restarts. The job format is still changing and stores are not migrated, so use `":memory:"` for now, or delete the file after an upgrade. |
 
 The service has no dependencies.
@@ -43,10 +43,11 @@ The service has no dependencies.
 | `state` | Board | `queued`, `assigned`, `in_progress`, `done`, `failed` or `canceled` |
 | `worker` | Board | The robot that holds it: the one it is assigned to, and that then does it |
 | `reason` | Whoever finished or canceled it | Why |
-| `created_at`, `updated_at` | Board | Unix times. `updated_at` moves on every change: assignment, assignment timeout, start, refusal, data patch, finish, cancel. |
-| `assigned_at`, `started_at`, `finished_at` | Board | Unix times, each present once it has happened. A refusal or an assignment timeout clears `assigned_at`. |
+| `created_at`, `updated_at` | Board | Unix times. `updated_at` moves on every change: assignment, reassignment, start, refusal, data patch, finish, cancel. |
+| `assigned_at`, `started_at`, `finished_at` | Board | Unix times, each present once it has happened. A refusal clears `assigned_at`; a reassignment resets it. |
 | `refusals` | Board | Every worker that refused the job: `[{"worker", "reason", "at"}]` |
-| `assignment_timeouts` | Board | How many times the job went back to `queued` because its worker neither started nor refused it in time |
+| `reassignments` | Board | How many times the job was taken from a worker with an overdue assignment and assigned to another |
+| `overdue` | Board | `assigned` jobs only: the worker has neither started nor refused the job within `assignment_timeout_sec`, so `request_job` can assign it to another worker |
 | `stale` | Board | `assigned` and `in_progress` jobs only: the worker's heartbeat is missing or older than `heartbeat_stale_sec` |
 
 **State rules.** These are the only rules the board enforces.
@@ -57,7 +58,7 @@ queued → assigned → in_progress → done | failed
 
 - A job starts `queued`. Only `request_job` moves it to `assigned`: the board has given it to a worker, which has not yet said it will do it.
 - The assigned worker either starts the job with `start_job`, which moves it to `in_progress`, or refuses it with `refuse_job`, which moves it back to `queued`. The board never assigns a worker a job it refused.
-- An assignment is soft. If the worker neither starts nor refuses the job within `assignment_timeout_sec`, the job goes back to `queued`. The worker made no decision, so it is not recorded as refusing and can be assigned the job again. Its late `start_job` or `refuse_job` is refused.
+- An assignment is soft. If the worker neither starts nor refuses the job within `assignment_timeout_sec`, the job stays `assigned` to it, marked `overdue`, and `request_job` offers it to other workers in the same order as the queued jobs. Until another worker is assigned it, the first worker can still start, refuse or finish it; after that those calls are refused. A worker that lost a job this way made no decision, so it is not recorded as refusing and can be assigned the job again.
 - A job `in_progress` is the worker's until it is final. The board never requeues it, however long it takes and even if the worker goes stale.
 - A job `in_progress` cannot be refused: its item may already be on the robot, so it is finished as `failed` instead.
 - Only the worker that holds a job can finish it, as `done` or `failed`, from `assigned` or `in_progress`.
@@ -94,7 +95,7 @@ refused call returns an error.
 | Call | Caller | Fields | Reply |
 | --- | --- | --- | --- |
 | `post_job` | Station | `kind`, `station` (required); `data`. Any other field is refused: put it in `data`. | `{"job_id": "j-0001"}` |
-| `request_job` | Robot | `worker`, `kinds`: the job kinds this worker can do, all among the configured `kinds` | Assigns the worker the next queued job of one of `kinds` that it has not refused: `{"available": true, "job": {...}}`, or `{"available": false}`. A worker that already holds a job, `assigned` or `in_progress`, gets that job again, whatever its kind, so a routine that restarts mid-job picks up where it was. |
+| `request_job` | Robot | `worker`, `kinds`: the job kinds this worker can do, all among the configured `kinds` | Assigns the worker the next job of one of `kinds` that it has not refused, from the queued jobs and the overdue assignments of other workers: `{"available": true, "job": {...}}`, or `{"available": false}`. A worker that already holds a job, `assigned` or `in_progress`, gets that job again, whatever its kind, so a routine that restarts mid-job picks up where it was. |
 | `start_job` | The assigned robot | `job_id`, `worker` | `{"ok": true}`. The job moves to `in_progress` and can no longer be refused. Starting a job already in progress changes nothing, so a routine that restarts mid-job can repeat the call. |
 | `refuse_job` | The assigned robot | `job_id`, `worker`; `reason` | `{"ok": true}`. The job goes back to `queued` for other workers, and this worker is never assigned it again. Only while the job is `assigned`. |
 | `get_job` | Anyone | `job_id` | `{"job": {...}}` |
@@ -158,9 +159,9 @@ and on `result.feasible == false` send
 and go back to `wait_for_job`. Otherwise send
 `{"start_job": {"job_id": "{{job.job_id}}", "worker": "tracer2a"}}` before
 the robot moves: from there the job is the robot's to finish, as `done` or
-`failed`. The check has to fit inside `assignment_timeout_sec`. If
-`start_job` is refused, the assignment timed out and the job may be another
-robot's: go back to `wait_for_job` without moving.
+`failed`. The check should fit inside `assignment_timeout_sec`: past it,
+another robot can be assigned the job. If `start_job` is refused, that has
+happened: go back to `wait_for_job` without moving.
 
 ## Trying it from the CLI
 
