@@ -1,7 +1,7 @@
 """The job board: jobs, their state rules, and the workers' heartbeats.
 
-Stations post jobs, a worker (a robot's routine) claims them one at a time
-with ``request_job``, and both sides read and patch the job's free-form
+Stations post jobs, a worker (a robot's routine) is assigned them one at a time
+by ``request_job``, and both sides read and patch the job's free-form
 ``data`` until the worker finishes it. The board enforces only the job's
 state; it never reads ``kind`` or ``data``. Where to load, where to deliver,
 who it is for and how the handoff is going are all keys in ``data``, agreed
@@ -12,7 +12,7 @@ memory: they arrive every few seconds, and after a restart a worker is
 simply unknown until its next one.
 
 Every method runs to completion without awaiting, so on the module's one
-event loop each call is atomic: two workers can never claim the same job.
+event loop each call is atomic: two workers can never be assigned the same job.
 """
 
 from __future__ import annotations
@@ -25,14 +25,17 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 QUEUED = "queued"
-CLAIMED = "claimed"
+ASSIGNED = "assigned"
+IN_PROGRESS = "in_progress"
 DONE = "done"
 FAILED = "failed"
 CANCELED = "canceled"
 
-STATES = (QUEUED, CLAIMED, DONE, FAILED, CANCELED)
+STATES = (QUEUED, ASSIGNED, IN_PROGRESS, DONE, FAILED, CANCELED)
 FINAL_STATES = (DONE, FAILED, CANCELED)
-OPEN_STATES = (QUEUED, CLAIMED)
+# A worker holds a job from its assignment until the job is final.
+HELD_STATES = (ASSIGNED, IN_PROGRESS)
+OPEN_STATES = (QUEUED,) + HELD_STATES
 
 LIST_LIMIT_DEFAULT = 100
 
@@ -49,7 +52,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     reason      TEXT NOT NULL DEFAULT '',
     created_at  REAL NOT NULL,
     updated_at  REAL NOT NULL,
-    claimed_at  REAL,
+    assigned_at REAL,
     finished_at REAL,
     started_at  REAL
 );
@@ -183,12 +186,12 @@ class JobBoard:
         return {"job_id": format_job_id(int(cursor.lastrowid or 0))}
 
     def request_job(self, request: Mapping[str, Any]) -> Dict[str, Any]:
-        """Claims the next job of one of ``kinds`` for ``worker``, skipping jobs it
+        """Assigns ``worker`` the next job of one of ``kinds``, skipping jobs it
         has refused, or returns the job it already holds (whatever its kind)."""
         worker = _text(request, "worker", required=True)
         kinds = self._kinds(request)
         held = self.db.execute(
-            "SELECT * FROM jobs WHERE state = ? AND worker = ? ORDER BY id LIMIT 1", (CLAIMED, worker)
+            "SELECT * FROM jobs WHERE state IN (?, ?) AND worker = ? ORDER BY id LIMIT 1", (*HELD_STATES, worker)
         ).fetchone()
         if held is not None:
             return {"available": True, "job": self._job(held)}
@@ -202,37 +205,40 @@ class JobBoard:
         row = min(queued, key=lambda r: (self._priority(r["station"]), r["created_at"], r["id"]))
         now = self.clock()
         self.db.execute(
-            "UPDATE jobs SET state = ?, worker = ?, claimed_at = ?, updated_at = ?, started_at = NULL"
+            "UPDATE jobs SET state = ?, worker = ?, assigned_at = ?, updated_at = ?, started_at = NULL"
             " WHERE id = ? AND state = ?",
-            (CLAIMED, worker, now, now, row["id"], QUEUED),
+            (ASSIGNED, worker, now, now, row["id"], QUEUED),
         )
         return {"available": True, "job": self.job(row["id"])}
 
     def start_job(self, request: Mapping[str, Any]) -> Dict[str, Any]:
-        """Marks a claimed job as started: the claiming worker has committed to
-        it, so it can no longer be refused. Starting it again changes nothing,
-        so a routine that restarts mid-job can repeat the call."""
-        row_id, row = self._claimed_by(request, "start")
-        if row["started_at"] is None:
+        """Moves an assigned job to in progress: its worker has taken it on, so
+        it can no longer be refused. Starting it again changes nothing, so a
+        routine that restarts mid-job can repeat the call."""
+        row_id, row = self._held_by(request, "start")
+        if row["state"] == ASSIGNED:
             now = self.clock()
-            self.db.execute("UPDATE jobs SET started_at = ?, updated_at = ? WHERE id = ?", (now, now, row_id))
+            self.db.execute(
+                "UPDATE jobs SET state = ?, started_at = ?, updated_at = ? WHERE id = ?",
+                (IN_PROGRESS, now, now, row_id),
+            )
         return {"ok": True}
 
     def refuse_job(self, request: Mapping[str, Any]) -> Dict[str, Any]:
-        """Puts a claimed job back in the queue for other workers. Only the
-        claiming worker can refuse it, and only before it starts the job: after
-        that the item may already be on the robot. ``request_job`` never offers
-        it to this worker again."""
-        row_id, row = self._claimed_by(request, "refuse")
-        if row["started_at"] is not None:
-            raise BoardError("%s has started. Finish it as failed instead" % format_job_id(row_id))
+        """Puts an assigned job back in the queue for other workers. Only the
+        worker it is assigned to can refuse it, and only before it starts the
+        job: after that the item may already be on the robot. ``request_job``
+        never assigns it to this worker again."""
+        row_id, row = self._held_by(request, "refuse")
+        if row["state"] != ASSIGNED:
+            raise BoardError("%s is in progress. Finish it as failed instead" % format_job_id(row_id))
         now = self.clock()
         self.db.execute(
             "INSERT OR REPLACE INTO refusals (job_id, worker, reason, at) VALUES (?, ?, ?, ?)",
             (row_id, row["worker"], _text(request, "reason"), now),
         )
         self.db.execute(
-            "UPDATE jobs SET state = ?, worker = '', claimed_at = NULL, updated_at = ? WHERE id = ?",
+            "UPDATE jobs SET state = ?, worker = '', assigned_at = NULL, updated_at = ? WHERE id = ?",
             (QUEUED, now, row_id),
         )
         return {"ok": True}
@@ -243,7 +249,7 @@ class JobBoard:
     def update_data(self, request: Mapping[str, Any]) -> Dict[str, Any]:
         """Applies ``data`` to the job's data as a JSON merge patch (RFC 7386):
         each key replaces the one there, an object merges into an object, and
-        null removes the key. Allowed while the job is queued or claimed."""
+        null removes the key. Allowed until the job is final."""
         row_id = self._job_id(request)
         patch = request.get("data")
         if not isinstance(patch, Mapping):
@@ -259,7 +265,7 @@ class JobBoard:
         state = _text(request, "state", required=True)
         if state not in (DONE, FAILED):
             raise BoardError("'state' must be %r or %r, not %r" % (DONE, FAILED, state))
-        row_id, _ = self._claimed_by(request, "finish")
+        row_id, _ = self._held_by(request, "finish")
         self._close(row_id, state, _text(request, "reason"))
         return {"ok": True}
 
@@ -313,10 +319,10 @@ class JobBoard:
         return self._worker(worker)
 
     def workers(self) -> Dict[str, Dict[str, Any]]:
-        """Every worker that has sent a heartbeat or holds a claimed job."""
+        """Every worker that has sent a heartbeat or holds a job."""
         names = set(self.heartbeats)
         names.update(
-            r["worker"] for r in self.db.execute("SELECT DISTINCT worker FROM jobs WHERE state = ?", (CLAIMED,))
+            r["worker"] for r in self.db.execute("SELECT DISTINCT worker FROM jobs WHERE state IN (?, ?)", HELD_STATES)
         )
         return {name: self._worker(name) for name in sorted(names)}
 
@@ -350,16 +356,16 @@ class JobBoard:
             raise BoardError("kinds %s are not among the configured kinds %s" % (unknown, self.kinds))
         return list(kinds)
 
-    def _claimed_by(self, request: Mapping[str, Any], verb: str) -> Tuple[int, sqlite3.Row]:
-        """The claimed job ``job_id``, if ``worker`` is the one holding it."""
+    def _held_by(self, request: Mapping[str, Any], verb: str) -> Tuple[int, sqlite3.Row]:
+        """The job ``job_id``, if ``worker`` holds it: assigned or in progress."""
         row_id = self._job_id(request)
         worker = _text(request, "worker", required=True)
         row = self._row(row_id)
-        if row["state"] != CLAIMED:
-            raise BoardError("%s is %s, not claimed" % (format_job_id(row_id), row["state"]))
+        if row["state"] not in HELD_STATES:
+            raise BoardError("%s is %s, not assigned or in progress" % (format_job_id(row_id), row["state"]))
         if row["worker"] != worker:
             raise BoardError(
-                "%s is claimed by %r; only that worker can %s it" % (format_job_id(row_id), row["worker"], verb)
+                "%s is assigned to %r; only that worker can %s it" % (format_job_id(row_id), row["worker"], verb)
             )
         return row_id, row
 
@@ -393,16 +399,15 @@ class JobBoard:
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
-        for key in ("claimed_at", "started_at", "finished_at"):
+        for key in ("assigned_at", "started_at", "finished_at"):
             if row[key] is not None:
                 job[key] = row[key]
         job["refusals"] = [
             {"worker": r["worker"], "reason": r["reason"], "at": r["at"]}
             for r in self.db.execute("SELECT * FROM refusals WHERE job_id = ? ORDER BY at", (row["id"],))
         ]
-        if row["state"] == CLAIMED:
+        if row["state"] in HELD_STATES:
             job["stale"] = self.is_stale(row["worker"])
-            job["started"] = row["started_at"] is not None
         return job
 
     def _worker(self, worker: str) -> Dict[str, Any]:
@@ -411,7 +416,7 @@ class JobBoard:
         if beat is not None:
             reply.update(mode=beat.mode, state=beat.state, last_error=beat.last_error, age_s=self.clock() - beat.at)
         held = self.db.execute(
-            "SELECT id FROM jobs WHERE state = ? AND worker = ? ORDER BY id LIMIT 1", (CLAIMED, worker)
+            "SELECT id FROM jobs WHERE state IN (?, ?) AND worker = ? ORDER BY id LIMIT 1", (*HELD_STATES, worker)
         ).fetchone()
         reply["job_id"] = format_job_id(held["id"]) if held is not None else ""
         return reply
