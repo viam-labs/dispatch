@@ -784,6 +784,21 @@ def test_only_held_jobs_carry_a_stale_flag(board, clock):
     assert "stale" not in board.get_job({"job_id": job_id})["job"]
 
 
+@pytest.mark.parametrize("end", ["done", "failed", "canceled"])
+def test_a_final_job_is_never_stale(board, clock, end):
+    job_id = post(board, clock)
+    request(board)
+    board.start_job({"job_id": job_id, "worker": "tracer2a"})
+    clock.advance(3600)
+    assert board.get_job({"job_id": job_id})["job"]["stale"] is True
+    if end == "canceled":
+        board.cancel_job({"job_id": job_id})
+    else:
+        board.finish_job({"job_id": job_id, "worker": "tracer2a", "state": end})
+    clock.advance(3600)
+    assert "stale" not in board.get_job({"job_id": job_id})["job"]
+
+
 # -- persistence -----------------------------------------------------------
 
 
