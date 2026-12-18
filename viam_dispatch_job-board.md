@@ -41,17 +41,18 @@ The service has no dependencies.
 | `state` | Board | `queued`, `claimed`, `done`, `failed` or `canceled` |
 | `worker` | Board | The robot that claimed it |
 | `reason` | Whoever finished or canceled it | Why |
-| `created_at`, `updated_at` | Board | Unix times. `updated_at` moves on every change: claim, data patch, finish, cancel. |
-| `claimed_at`, `finished_at` | Board | Unix times, each present once it has happened |
+| `created_at`, `updated_at` | Board | Unix times. `updated_at` moves on every change: claim, start, refusal, data patch, finish, cancel. |
+| `claimed_at`, `started_at`, `finished_at` | Board | Unix times, each present once it has happened |
 | `refusals` | Board | Every worker that refused the job: `[{"worker", "reason", "at"}]` |
 | `stale` | Board | Claimed jobs only: the worker's heartbeat is missing or older than `heartbeat_stale_sec` |
-| `started` | Board | Claimed jobs only: someone has patched the job's data since it was claimed, so it can no longer be refused |
+| `started` | Board | Claimed jobs only: the worker has called `start_job`, so it can no longer refuse the job |
 
 **State rules.** These are the only rules the board enforces.
 
 - A job starts `queued`. Only `request_job` moves it to `claimed`.
 - Only the worker that claimed a job can finish it, as `done` or `failed`.
-- Only the worker that claimed a job can refuse it, which puts it back to `queued`, and only before it has started: before anyone patches its data after the claim. A started job may already have its item on the robot, so it is finished as `failed` instead. A worker is never offered a job it refused.
+- Only the worker that claimed a job can start it, with `start_job`. Starting says the worker has committed to the job; it is not a state, and a job can be finished without it.
+- Only the worker that claimed a job can refuse it, which puts it back to `queued`, and only before it has started. A started job may already have its item on the robot, so it is finished as `failed` instead. A worker is never offered a job it refused.
 - A `queued` or `claimed` job can be canceled.
 - `done`, `failed` and `canceled` are final, and so is the data of a job in one of them.
 
@@ -86,6 +87,7 @@ refused call returns an error.
 | --- | --- | --- | --- |
 | `post_job` | Station | `kind`, `station` (required); `data`. Any other field is refused: put it in `data`. | `{"job_id": "j-0001"}` |
 | `request_job` | Robot | `worker`, `kinds`: the job kinds this worker can do, all among the configured `kinds` | Claims the next queued job of one of `kinds` that the worker has not refused: `{"available": true, "job": {...}}`, or `{"available": false}`. A worker that already holds a claimed job gets that job again, whatever its kind, so a routine that restarts mid-job picks up where it was. |
+| `start_job` | The claiming robot | `job_id`, `worker` | `{"ok": true}`. From here the job can no longer be refused. Starting a started job changes nothing, so a routine that restarts mid-job can repeat the call. |
 | `refuse_job` | The claiming robot | `job_id`, `worker`; `reason` | `{"ok": true}`. The job goes back to `queued` for other workers. Refused once it has started. |
 | `get_job` | Anyone | `job_id` | `{"job": {...}}` |
 | `update_data` | Station or robot | `job_id`, `data`: a [JSON merge patch](https://www.rfc-editor.org/rfc/rfc7386) applied to the job's data. Each key replaces the one there, an object merges into an object, and null removes the key. Only while the job is `queued` or `claimed`. | `{"ok": true, "data": {...}}`, the job's data after the patch |
@@ -144,8 +146,10 @@ A mode can check a job before starting it, and refuse it if the robot can't
 do it. For example, ask navigation whether `job.data.dropoff` is reachable,
 and on `result.feasible == false` send
 `{"refuse_job": {"job_id": "{{job.job_id}}", "worker": "tracer2a", "reason": "dropoff unreachable"}}`
-and go back to `wait_for_job`. The check has to come before the first
-`update_data`.
+and go back to `wait_for_job`. Otherwise send
+`{"start_job": {"job_id": "{{job.job_id}}", "worker": "tracer2a"}}` before
+the robot moves: from there the job is the robot's to finish, as `done` or
+`failed`.
 
 ## Trying it from the CLI
 

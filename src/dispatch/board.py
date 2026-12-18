@@ -22,7 +22,7 @@ import sqlite3
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 QUEUED = "queued"
 CLAIMED = "claimed"
@@ -51,7 +51,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     updated_at  REAL NOT NULL,
     claimed_at  REAL,
     finished_at REAL,
-    started     INTEGER NOT NULL DEFAULT 0
+    started_at  REAL
 );
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs (state);
 CREATE TABLE IF NOT EXISTS refusals (
@@ -202,34 +202,34 @@ class JobBoard:
         row = min(queued, key=lambda r: (self._priority(r["station"]), r["created_at"], r["id"]))
         now = self.clock()
         self.db.execute(
-            "UPDATE jobs SET state = ?, worker = ?, claimed_at = ?, updated_at = ?, started = 0"
+            "UPDATE jobs SET state = ?, worker = ?, claimed_at = ?, updated_at = ?, started_at = NULL"
             " WHERE id = ? AND state = ?",
             (CLAIMED, worker, now, now, row["id"], QUEUED),
         )
         return {"available": True, "job": self.job(row["id"])}
 
+    def start_job(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        """Marks a claimed job as started: the claiming worker has committed to
+        it, so it can no longer be refused. Starting it again changes nothing,
+        so a routine that restarts mid-job can repeat the call."""
+        row_id, row = self._claimed_by(request, "start")
+        if row["started_at"] is None:
+            now = self.clock()
+            self.db.execute("UPDATE jobs SET started_at = ?, updated_at = ? WHERE id = ?", (now, now, row_id))
+        return {"ok": True}
+
     def refuse_job(self, request: Mapping[str, Any]) -> Dict[str, Any]:
         """Puts a claimed job back in the queue for other workers. Only the
-        claiming worker can refuse it, and only before anyone has patched its
-        data since the claim: after that the job has started, and the item may
-        already be on the robot. ``request_job`` never offers it to this worker again."""
-        row_id = self._job_id(request)
-        worker = _text(request, "worker", required=True)
-        row = self._row(row_id)
-        if row["state"] != CLAIMED:
-            raise BoardError("%s is %s, not claimed" % (format_job_id(row_id), row["state"]))
-        if row["worker"] != worker:
-            raise BoardError(
-                "%s is claimed by %r; only that worker can refuse it" % (format_job_id(row_id), row["worker"])
-            )
-        if row["started"]:
-            raise BoardError(
-                "%s has started: its data changed after the claim. Finish it as failed instead" % format_job_id(row_id)
-            )
+        claiming worker can refuse it, and only before it starts the job: after
+        that the item may already be on the robot. ``request_job`` never offers
+        it to this worker again."""
+        row_id, row = self._claimed_by(request, "refuse")
+        if row["started_at"] is not None:
+            raise BoardError("%s has started. Finish it as failed instead" % format_job_id(row_id))
         now = self.clock()
         self.db.execute(
             "INSERT OR REPLACE INTO refusals (job_id, worker, reason, at) VALUES (?, ?, ?, ?)",
-            (row_id, worker, _text(request, "reason"), now),
+            (row_id, row["worker"], _text(request, "reason"), now),
         )
         self.db.execute(
             "UPDATE jobs SET state = ?, worker = '', claimed_at = NULL, updated_at = ? WHERE id = ?",
@@ -252,25 +252,14 @@ class JobBoard:
         if row["state"] not in OPEN_STATES:
             raise BoardError("%s is %s; its data can no longer change" % (format_job_id(row_id), row["state"]))
         data = merge_patch(json.loads(row["data"]), patch)
-        self.db.execute(
-            "UPDATE jobs SET data = ?, updated_at = ?, started = started OR ? WHERE id = ?",
-            (_dump(data), self.clock(), row["state"] == CLAIMED, row_id),
-        )
+        self.db.execute("UPDATE jobs SET data = ?, updated_at = ? WHERE id = ?", (_dump(data), self.clock(), row_id))
         return {"ok": True, "data": data}
 
     def finish_job(self, request: Mapping[str, Any]) -> Dict[str, Any]:
-        row_id = self._job_id(request)
         state = _text(request, "state", required=True)
         if state not in (DONE, FAILED):
             raise BoardError("'state' must be %r or %r, not %r" % (DONE, FAILED, state))
-        worker = _text(request, "worker", required=True)
-        row = self._row(row_id)
-        if row["state"] != CLAIMED:
-            raise BoardError("%s is %s, not claimed" % (format_job_id(row_id), row["state"]))
-        if row["worker"] != worker:
-            raise BoardError(
-                "%s is claimed by %r; only that worker can finish it" % (format_job_id(row_id), row["worker"])
-            )
+        row_id, _ = self._claimed_by(request, "finish")
         self._close(row_id, state, _text(request, "reason"))
         return {"ok": True}
 
@@ -361,6 +350,19 @@ class JobBoard:
             raise BoardError("kinds %s are not among the configured kinds %s" % (unknown, self.kinds))
         return list(kinds)
 
+    def _claimed_by(self, request: Mapping[str, Any], verb: str) -> Tuple[int, sqlite3.Row]:
+        """The claimed job ``job_id``, if ``worker`` is the one holding it."""
+        row_id = self._job_id(request)
+        worker = _text(request, "worker", required=True)
+        row = self._row(row_id)
+        if row["state"] != CLAIMED:
+            raise BoardError("%s is %s, not claimed" % (format_job_id(row_id), row["state"]))
+        if row["worker"] != worker:
+            raise BoardError(
+                "%s is claimed by %r; only that worker can %s it" % (format_job_id(row_id), row["worker"], verb)
+            )
+        return row_id, row
+
     def _job_id(self, request: Mapping[str, Any]) -> int:
         if request.get("job_id") is None:
             raise BoardError("'job_id' is required")
@@ -391,7 +393,7 @@ class JobBoard:
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
-        for key in ("claimed_at", "finished_at"):
+        for key in ("claimed_at", "started_at", "finished_at"):
             if row[key] is not None:
                 job[key] = row[key]
         job["refusals"] = [
@@ -400,7 +402,7 @@ class JobBoard:
         ]
         if row["state"] == CLAIMED:
             job["stale"] = self.is_stale(row["worker"])
-            job["started"] = bool(row["started"])
+            job["started"] = row["started_at"] is not None
         return job
 
     def _worker(self, worker: str) -> Dict[str, Any]:

@@ -29,7 +29,7 @@ from .settings import Settings
 LOGGER = getLogger(__name__)
 
 # Calls that change something are logged; reads and heartbeats are not.
-WRITES = ("post_job", "request_job", "refuse_job", "update_data", "finish_job", "cancel_job")
+WRITES = ("post_job", "request_job", "start_job", "refuse_job", "update_data", "finish_job", "cancel_job")
 READS = ("get_job", "list_jobs", "heartbeat", "get_worker", "status")
 CALLS = WRITES + READS
 
@@ -107,6 +107,7 @@ class JobBoardService(Generic, EasyResource):
         handlers: Dict[str, Callable[[Mapping[str, Any]], Dict[str, Any]]] = {
             "post_job": self.board.post_job,
             "request_job": self.board.request_job,
+            "start_job": self.board.start_job,
             "refuse_job": self.board.refuse_job,
             "get_job": self.board.get_job,
             "update_data": self.board.update_data,

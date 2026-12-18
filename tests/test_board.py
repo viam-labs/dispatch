@@ -255,20 +255,65 @@ def test_a_queued_job_cannot_be_refused(board, clock):
 def test_a_started_job_cannot_be_refused(board, clock):
     job_id = post(board, clock)
     claim(board)
-    assert board.get_job({"job_id": job_id})["job"]["started"] is False
-    board.update_data({"job_id": job_id, "data": {"handoff": "at_pickup"}})
-    assert board.get_job({"job_id": job_id})["job"]["started"] is True
+    job = board.get_job({"job_id": job_id})["job"]
+    assert job["started"] is False and "started_at" not in job
+    clock.advance(5)
+    assert board.start_job({"job_id": job_id, "worker": "tracer2a"}) == {"ok": True}
+    job = board.get_job({"job_id": job_id})["job"]
+    assert job["started"] is True
+    assert job["started_at"] == job["updated_at"] == clock()
     with pytest.raises(BoardError, match="has started"):
         board.refuse_job({"job_id": job_id, "worker": "tracer2a"})
     assert board.get_job({"job_id": job_id})["job"]["state"] == "claimed"
 
 
-def test_data_patched_while_queued_does_not_count_as_started(board, clock):
+def test_patching_data_does_not_start_a_job(board, clock):
     job_id = post(board, clock)
-    board.update_data({"job_id": job_id, "data": {"dropoff": "front-desk"}})
     claim(board)
+    board.update_data({"job_id": job_id, "data": {"handoff": "ready"}})
     assert board.get_job({"job_id": job_id})["job"]["started"] is False
     board.refuse_job({"job_id": job_id, "worker": "tracer2a"})
+    assert board.get_job({"job_id": job_id})["job"]["state"] == "queued"
+
+
+def test_starting_again_changes_nothing(board, clock):
+    job_id = post(board, clock)
+    claim(board)
+    board.start_job({"job_id": job_id, "worker": "tracer2a"})
+    before = board.get_job({"job_id": job_id})["job"]
+    clock.advance(30)
+    assert board.start_job({"job_id": job_id, "worker": "tracer2a"}) == {"ok": True}
+    after = board.get_job({"job_id": job_id})["job"]
+    assert (after["started_at"], after["updated_at"]) == (before["started_at"], before["updated_at"])
+
+
+def test_only_the_claiming_worker_can_start(board, clock):
+    job_id = post(board, clock)
+    with pytest.raises(BoardError, match="not claimed"):
+        board.start_job({"job_id": job_id, "worker": "tracer2a"})
+    claim(board, "tracer2a")
+    with pytest.raises(BoardError, match="only that worker can start"):
+        board.start_job({"job_id": job_id, "worker": "tracer2b"})
+    assert board.get_job({"job_id": job_id})["job"]["started"] is False
+
+
+def test_a_job_can_finish_without_being_started(board, clock):
+    job_id = post(board, clock)
+    claim(board)
+    board.finish_job({"job_id": job_id, "state": "failed", "worker": "tracer2a", "reason": "arm fault"})
+    job = board.get_job({"job_id": job_id})["job"]
+    assert job["state"] == "failed" and "started_at" not in job
+
+
+def test_a_finished_job_keeps_when_it_started(board, clock):
+    job_id = post(board, clock)
+    claim(board)
+    board.start_job({"job_id": job_id, "worker": "tracer2a"})
+    started_at = clock()
+    clock.advance(60)
+    board.finish_job({"job_id": job_id, "state": "done", "worker": "tracer2a"})
+    job = board.get_job({"job_id": job_id})["job"]
+    assert job["started_at"] == started_at and "started" not in job
 
 
 def test_a_reclaimed_job_starts_fresh(board, clock):
@@ -276,7 +321,8 @@ def test_a_reclaimed_job_starts_fresh(board, clock):
     claim(board, "tracer2a")
     board.refuse_job({"job_id": job_id, "worker": "tracer2a"})
     claim(board, "tracer2b")
-    assert board.get_job({"job_id": job_id})["job"]["started"] is False
+    job = board.get_job({"job_id": job_id})["job"]
+    assert job["started"] is False and "started_at" not in job
 
 
 # -- data ----------------------------------------------------------------

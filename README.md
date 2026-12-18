@@ -11,7 +11,7 @@ and each station decides how it loads the robot.
 
 - [`viam:dispatch:job-board`](viam_dispatch_job-board.md) — a
   generic service whose DoCommands are the board's calls (`post_job`,
-  `request_job`, `refuse_job`, `update_data`, `finish_job`, …). The
+  `request_job`, `start_job`, `refuse_job`, `update_data`, `finish_job`, …). The
   [model documentation](viam_dispatch_job-board.md) is the reference
   for every config attribute and call.
 
