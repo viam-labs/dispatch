@@ -2,7 +2,7 @@
 
 A request names one call as its key, with the call's fields as the value:
 
-    {"post_job": {"kind": "package", "station": "package-buddy", ...}}
+    {"post_job": {"kind": "package", "actor": "package-buddy", ...}}
 
 Any request may also carry a ``"comment"``, which is logged with the call.
 A refused call raises, so the caller sees an error rather than a reply.
@@ -30,7 +30,7 @@ LOGGER = getLogger(__name__)
 
 # Calls that change something are logged; reads and heartbeats are not.
 WRITES = ("post_job", "request_job", "start_job", "refuse_job", "update_data", "finish_job", "cancel_job")
-READS = ("get_job", "list_jobs", "heartbeat", "get_worker", "status")
+READS = ("get_job", "list_jobs", "heartbeat", "get_actor", "status")
 CALLS = WRITES + READS
 
 
@@ -66,7 +66,7 @@ class JobBoardService(Generic, EasyResource):
         if self.board is not None and self.board.path == settings.store:
             self.board.configure(
                 kinds=settings.kinds,
-                station_priority=settings.station_priority,
+                source_priority=settings.source_priority,
                 heartbeat_stale_sec=settings.heartbeat_stale_sec,
                 assignment_timeout_sec=settings.assignment_timeout_sec,
             )
@@ -78,7 +78,7 @@ class JobBoardService(Generic, EasyResource):
             self.board = JobBoard(
                 settings.store,
                 kinds=settings.kinds,
-                station_priority=settings.station_priority,
+                source_priority=settings.source_priority,
                 heartbeat_stale_sec=settings.heartbeat_stale_sec,
                 assignment_timeout_sec=settings.assignment_timeout_sec,
             )
@@ -117,7 +117,7 @@ class JobBoardService(Generic, EasyResource):
             "cancel_job": self.board.cancel_job,
             "list_jobs": self.board.list_jobs,
             "heartbeat": self.board.heartbeat,
-            "get_worker": self.board.get_worker,
+            "get_actor": self.board.get_actor,
             "status": self.status,
         }
         try:
@@ -142,11 +142,11 @@ class JobBoardService(Generic, EasyResource):
             "build": build_info(),
             "store": self.settings.store,
             "kinds": list(self.settings.kinds),
-            "station_priority": list(self.settings.station_priority),
+            "source_priority": list(self.settings.source_priority),
             "heartbeat_stale_sec": self.settings.heartbeat_stale_sec,
             "assignment_timeout_sec": self.settings.assignment_timeout_sec,
             "jobs": self.board.counts(),
-            "workers": self.board.workers(),
+            "actors": self.board.actors(),
         }
 
     async def close(self) -> None:

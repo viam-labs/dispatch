@@ -6,7 +6,7 @@ from dispatch.settings import ConfigError, Settings
 def test_only_kinds_is_required():
     settings = Settings.parse({"kinds": ["package"]}, env={"VIAM_MODULE_DATA": "/data/dispatch"})
     assert settings.kinds == ["package"]
-    assert settings.station_priority == []
+    assert settings.source_priority == []
     assert settings.heartbeat_stale_sec == 60
     assert settings.assignment_timeout_sec == 60
     assert settings.store == "/data/dispatch/jobs.sqlite"
@@ -20,14 +20,14 @@ def test_every_attribute():
     settings = Settings.parse(
         {
             "kinds": ["coffee", "package"],
-            "station_priority": ["cappuccina", "package-buddy"],
+            "source_priority": ["cappuccina", "package-buddy"],
             "heartbeat_stale_sec": 30,
             "assignment_timeout_sec": 20,
             "store": "/var/lib/dispatch/jobs.sqlite",
         }
     )
     assert settings.kinds == ["coffee", "package"]
-    assert settings.station_priority == ["cappuccina", "package-buddy"]
+    assert settings.source_priority == ["cappuccina", "package-buddy"]
     assert settings.heartbeat_stale_sec == 30
     assert settings.assignment_timeout_sec == 20
     assert settings.store == "/var/lib/dispatch/jobs.sqlite"
@@ -41,7 +41,7 @@ def test_every_attribute():
         {"kinds": "package"},
         {"kinds": ["package", ""]},
         {"kinds": ["package", "package"]},
-        {"kinds": ["package"], "station_priority": "cappuccina"},
+        {"kinds": ["package"], "source_priority": "cappuccina"},
         {"kinds": ["package"], "heartbeat_stale_sec": 0},
         {"kinds": ["package"], "heartbeat_stale_sec": True},
         {"kinds": ["package"], "assignment_timeout_sec": 0},

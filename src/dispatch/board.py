@@ -1,18 +1,20 @@
-"""The job board: jobs, their state rules, and the workers' heartbeats.
+"""The job board: jobs, their state rules, and the actors' heartbeats.
 
-Stations post jobs, a worker (a robot's routine) is assigned them one at a time
-by ``request_job``, and both sides read and patch the job's free-form
-``data`` until the worker finishes it. The board enforces only the job's
-state; it never reads ``kind`` or ``data``. Where to load, where to deliver,
-who it is for and how the handoff is going are all keys in ``data``, agreed
-between a station and the routine.
+Anything that calls the board is an actor, known only by the name it gives.
+One actor posts a job (its source actor), another is assigned it by
+``request_job`` (its assigned actor), and both read and patch the job's
+free-form ``data`` until the assigned actor finishes it. The same actor can
+be the source of one job and assigned another: a role belongs to a job, not
+to an actor. The board enforces only the job's state; it never reads
+``kind`` or ``data``. Where to load, where to deliver, who it is for and how
+the handoff is going are all keys in ``data``, agreed between the actors.
 
 Jobs live in SQLite so they survive a restart. Heartbeats are kept in
-memory: they arrive every few seconds, and after a restart a worker is
+memory: they arrive every few seconds, and after a restart an actor is
 simply unknown until its next one.
 
 Every method runs to completion without awaiting, so on the module's one
-event loop each call is atomic: two workers can never be assigned the same job.
+event loop each call is atomic: two actors can never be assigned the same job.
 """
 
 from __future__ import annotations
@@ -33,23 +35,23 @@ CANCELED = "canceled"
 
 STATES = (QUEUED, ASSIGNED, IN_PROGRESS, DONE, FAILED, CANCELED)
 FINAL_STATES = (DONE, FAILED, CANCELED)
-# A worker holds a job from its assignment until the job is final.
+# An actor holds a job from its assignment until the job is final.
 HELD_STATES = (ASSIGNED, IN_PROGRESS)
 OPEN_STATES = (QUEUED,) + HELD_STATES
 
 LIST_LIMIT_DEFAULT = 100
 
-POST_FIELDS = ("kind", "station", "data", "latest_status")
+POST_FIELDS = ("kind", "actor", "data", "latest_status")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     kind        TEXT NOT NULL,
     seq         INTEGER NOT NULL,
-    station     TEXT NOT NULL,
+    source_actor TEXT NOT NULL,
     data        TEXT NOT NULL DEFAULT '{}',
     state       TEXT NOT NULL,
-    worker      TEXT NOT NULL DEFAULT '',
+    assigned_actor TEXT NOT NULL DEFAULT '',
     latest_status TEXT NOT NULL DEFAULT '',
     created_at  REAL NOT NULL,
     updated_at  REAL NOT NULL,
@@ -62,10 +64,10 @@ CREATE TABLE IF NOT EXISTS jobs (
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs (state);
 CREATE TABLE IF NOT EXISTS refusals (
     job_id  INTEGER NOT NULL,
-    worker  TEXT NOT NULL,
+    actor   TEXT NOT NULL,
     reason  TEXT NOT NULL DEFAULT '',
     at      REAL NOT NULL,
-    PRIMARY KEY (job_id, worker)
+    PRIMARY KEY (job_id, actor)
 );
 """
 
@@ -76,7 +78,7 @@ class BoardError(Exception):
 
 @dataclass
 class Heartbeat:
-    worker: str
+    actor: str
     mode: str
     state: str
     last_error: str
@@ -143,14 +145,14 @@ class JobBoard:
         path: str,
         *,
         kinds: Sequence[str],
-        station_priority: Sequence[str] = (),
+        source_priority: Sequence[str] = (),
         heartbeat_stale_sec: float = 60.0,
         assignment_timeout_sec: float = 60.0,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.path = path
         self.kinds = list(kinds)
-        self.station_priority = list(station_priority)
+        self.source_priority = list(source_priority)
         self.heartbeat_stale_sec = float(heartbeat_stale_sec)
         self.assignment_timeout_sec = float(assignment_timeout_sec)
         self.clock = clock
@@ -168,13 +170,13 @@ class JobBoard:
         self,
         *,
         kinds: Sequence[str],
-        station_priority: Sequence[str],
+        source_priority: Sequence[str],
         heartbeat_stale_sec: float,
         assignment_timeout_sec: float,
     ) -> None:
         """Takes new settings without touching the jobs or heartbeats."""
         self.kinds = list(kinds)
-        self.station_priority = list(station_priority)
+        self.source_priority = list(source_priority)
         self.heartbeat_stale_sec = float(heartbeat_stale_sec)
         self.assignment_timeout_sec = float(assignment_timeout_sec)
 
@@ -184,7 +186,7 @@ class JobBoard:
         kind = _text(request, "kind", required=True)
         if kind not in self.kinds:
             raise BoardError("kind %r is not one of the configured kinds %s" % (kind, self.kinds))
-        station = _text(request, "station", required=True)
+        actor = _text(request, "actor", required=True)
         unknown = sorted(key for key in request if key not in POST_FIELDS)
         if unknown:
             raise BoardError("post_job takes only %s; put %s in 'data'" % (list(POST_FIELDS), unknown))
@@ -196,45 +198,45 @@ class JobBoard:
         now = self.clock()
         seq = self.db.execute("SELECT COALESCE(MAX(seq), 0) + 1 FROM jobs WHERE kind = ?", (kind,)).fetchone()[0]
         self.db.execute(
-            "INSERT INTO jobs (kind, seq, station, data, latest_status, state, created_at, updated_at)"
+            "INSERT INTO jobs (kind, seq, source_actor, data, latest_status, state, created_at, updated_at)"
             " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (kind, seq, station, _dump(merge_patch({}, data)), _text(request, "latest_status"), QUEUED, now, now),
+            (kind, seq, actor, _dump(merge_patch({}, data)), _text(request, "latest_status"), QUEUED, now, now),
         )
         return {"job_id": format_job_id(kind, seq)}
 
     def request_job(self, request: Mapping[str, Any]) -> Dict[str, Any]:
-        """Assigns ``worker`` the next job of one of ``kinds``, skipping jobs it
+        """Assigns ``actor`` the next job of one of ``kinds``, skipping jobs it
         has refused, or returns the job it already holds (whatever its kind).
 
-        An assignment is soft: one its worker has neither started nor refused
+        An assignment is soft: one its actor has neither started nor refused
         within ``assignment_timeout_sec`` is offered again alongside the queued
-        jobs, and until another worker takes it, it is still the first worker's."""
-        worker = _text(request, "worker", required=True)
+        jobs, and until another actor takes it, it is still the first actor's."""
+        actor = _text(request, "actor", required=True)
         kinds = self._kinds(request)
         held = self.db.execute(
-            "SELECT * FROM jobs WHERE state IN (?, ?) AND worker = ? ORDER BY id LIMIT 1", (*HELD_STATES, worker)
+            "SELECT * FROM jobs WHERE state IN (?, ?) AND assigned_actor = ? ORDER BY id LIMIT 1", (*HELD_STATES, actor)
         ).fetchone()
         if held is not None:
             return {"available": True, "job": self._job(held)}
         now = self.clock()
         open_jobs = self.db.execute(
             "SELECT * FROM jobs WHERE (state = ? OR (state = ? AND ? - assigned_at > ?)) AND kind IN (%s)"
-            " AND id NOT IN (SELECT job_id FROM refusals WHERE worker = ?)" % ",".join("?" * len(kinds)),
-            (QUEUED, ASSIGNED, now, self.assignment_timeout_sec, *kinds, worker),
+            " AND id NOT IN (SELECT job_id FROM refusals WHERE actor = ?)" % ",".join("?" * len(kinds)),
+            (QUEUED, ASSIGNED, now, self.assignment_timeout_sec, *kinds, actor),
         ).fetchall()
         if not open_jobs:
             return {"available": False}
-        row = min(open_jobs, key=lambda r: (self._priority(r["station"]), r["created_at"], r["id"]))
+        row = min(open_jobs, key=lambda r: (self._priority(r["source_actor"]), r["created_at"], r["id"]))
         self.db.execute(
-            "UPDATE jobs SET state = ?, worker = ?, assigned_at = ?, updated_at = ?, started_at = NULL,"
+            "UPDATE jobs SET state = ?, assigned_actor = ?, assigned_at = ?, updated_at = ?, started_at = NULL,"
             " reassignments = reassignments + ? WHERE id = ?",
-            (ASSIGNED, worker, now, now, row["state"] == ASSIGNED, row["id"]),
+            (ASSIGNED, actor, now, now, row["state"] == ASSIGNED, row["id"]),
         )
         assigned = self.db.execute("SELECT * FROM jobs WHERE id = ?", (row["id"],)).fetchone()
         return {"available": True, "job": self._job(assigned)}
 
     def start_job(self, request: Mapping[str, Any]) -> Dict[str, Any]:
-        """Moves an assigned job to in progress: its worker has taken it on, so
+        """Moves an assigned job to in progress: its actor has taken it on, so
         it can no longer be refused. Starting it again changes nothing but the
         ``latest_status`` it carries, so a routine that restarts mid-job can
         repeat the call."""
@@ -252,21 +254,21 @@ class JobBoard:
         return {"ok": True}
 
     def refuse_job(self, request: Mapping[str, Any]) -> Dict[str, Any]:
-        """Puts an assigned job back in the queue for other workers. Only the
-        worker it is assigned to can refuse it, and only before it starts the
+        """Puts an assigned job back in the queue for other actors. Only the
+        actor it is assigned to can refuse it, and only before it starts the
         job: after that the item may already be on the robot. ``request_job``
-        never assigns it to this worker again. Its ``reason`` is kept with the
+        never assigns it to this actor again. Its ``reason`` is kept with the
         refusal, not in the job's status line."""
         row = self._held_by(request, "refuse")
         if row["state"] != ASSIGNED:
             raise BoardError("%s is in progress. Finish it as failed instead" % _name(row))
         now = self.clock()
         self.db.execute(
-            "INSERT OR REPLACE INTO refusals (job_id, worker, reason, at) VALUES (?, ?, ?, ?)",
-            (row["id"], row["worker"], _text(request, "reason"), now),
+            "INSERT OR REPLACE INTO refusals (job_id, actor, reason, at) VALUES (?, ?, ?, ?)",
+            (row["id"], row["assigned_actor"], _text(request, "reason"), now),
         )
         self.db.execute(
-            "UPDATE jobs SET state = ?, worker = '', assigned_at = NULL, updated_at = ? WHERE id = ?",
+            "UPDATE jobs SET state = ?, assigned_actor = '', assigned_at = NULL, updated_at = ? WHERE id = ?",
             (QUEUED, now, row["id"]),
         )
         return {"ok": True}
@@ -311,7 +313,7 @@ class JobBoard:
         return {"ok": True}
 
     def list_jobs(self, request: Mapping[str, Any]) -> Dict[str, Any]:
-        """Newest first. ``state`` and ``station`` filter; ``limit`` caps the count."""
+        """Newest first. ``state`` and ``source_actor`` filter; ``limit`` caps the count."""
         clauses: List[str] = []
         args: List[Any] = []
         state = _text(request, "state")
@@ -320,47 +322,48 @@ class JobBoard:
                 raise BoardError("'state' must be one of %s" % (list(STATES),))
             clauses.append("state = ?")
             args.append(state)
-        station = _text(request, "station")
-        if station:
-            clauses.append("station = ?")
-            args.append(station)
+        source = _text(request, "source_actor")
+        if source:
+            clauses.append("source_actor = ?")
+            args.append(source)
         limit = request.get("limit", LIST_LIMIT_DEFAULT)
         if not isinstance(limit, (int, float)) or isinstance(limit, bool) or limit < 1:
             raise BoardError("'limit' must be a positive number")
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         rows = self.db.execute("SELECT * FROM jobs%s ORDER BY id DESC LIMIT ?" % where, (*args, int(limit))).fetchall()
-        return {"jobs": [self._job(r) for r in rows], "workers": self.workers()}
+        return {"jobs": [self._job(r) for r in rows], "actors": self.actors()}
 
-    # -- workers ------------------------------------------------------------
+    # -- actors -------------------------------------------------------------
 
     def heartbeat(self, request: Mapping[str, Any]) -> Dict[str, Any]:
-        worker = _text(request, "worker", required=True)
+        actor = _text(request, "actor", required=True)
 
         # Lenient: these come from a routine's templates, and a heartbeat that
-        # is refused for a field's shape would make a live worker look stale.
+        # is refused for a field's shape would make a live actor look stale.
         def field(key: str) -> str:
             value = request.get(key)
             return "" if value is None else str(value)
 
-        self.heartbeats[worker] = Heartbeat(
-            worker=worker, mode=field("mode"), state=field("state"), last_error=field("last_error"), at=self.clock()
+        self.heartbeats[actor] = Heartbeat(
+            actor=actor, mode=field("mode"), state=field("state"), last_error=field("last_error"), at=self.clock()
         )
         return {"ok": True}
 
-    def get_worker(self, request: Mapping[str, Any]) -> Dict[str, Any]:
-        worker = _text(request, "worker", required=True)
-        return self._worker(worker)
+    def get_actor(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        return self._actor(_text(request, "actor", required=True))
 
-    def workers(self) -> Dict[str, Dict[str, Any]]:
-        """Every worker that has sent a heartbeat or holds a job."""
+    def actors(self) -> Dict[str, Dict[str, Any]]:
+        """Every actor that has sent a heartbeat, holds a job, or is the source
+        of a job that is not final."""
         names = set(self.heartbeats)
-        names.update(
-            r["worker"] for r in self.db.execute("SELECT DISTINCT worker FROM jobs WHERE state IN (?, ?)", HELD_STATES)
-        )
-        return {name: self._worker(name) for name in sorted(names)}
+        for row in self.db.execute(
+            "SELECT source_actor, assigned_actor FROM jobs WHERE state IN (?, ?, ?)", OPEN_STATES
+        ):
+            names.update(name for name in row if name)
+        return {name: self._actor(name) for name in sorted(names)}
 
-    def is_stale(self, worker: str) -> bool:
-        beat = self.heartbeats.get(worker)
+    def is_stale(self, actor: str) -> bool:
+        beat = self.heartbeats.get(actor)
         return beat is None or self.clock() - beat.at > self.heartbeat_stale_sec
 
     def counts(self) -> Dict[str, int]:
@@ -372,32 +375,34 @@ class JobBoard:
     # -- internals ----------------------------------------------------------
 
     def _overdue(self, row: sqlite3.Row) -> bool:
-        """An assignment its worker has neither started nor refused in time."""
+        """An assignment its actor has neither started nor refused in time."""
         return row["state"] == ASSIGNED and self.clock() - row["assigned_at"] > self.assignment_timeout_sec
 
-    def _priority(self, station: str) -> int:
+    def _priority(self, source: str) -> int:
         try:
-            return self.station_priority.index(station)
+            return self.source_priority.index(source)
         except ValueError:
-            return len(self.station_priority)
+            return len(self.source_priority)
 
     def _kinds(self, request: Mapping[str, Any]) -> List[str]:
         kinds = request.get("kinds")
         if not isinstance(kinds, (list, tuple)) or not kinds or not all(isinstance(k, str) for k in kinds):
-            raise BoardError("'kinds' is required: the job kinds this worker can do, as a list of strings")
+            raise BoardError("'kinds' is required: the job kinds this actor can do, as a list of strings")
         unknown = [k for k in kinds if k not in self.kinds]
         if unknown:
             raise BoardError("kinds %s are not among the configured kinds %s" % (unknown, self.kinds))
         return list(kinds)
 
     def _held_by(self, request: Mapping[str, Any], verb: str) -> sqlite3.Row:
-        """The job ``job_id``, if ``worker`` holds it: assigned or in progress."""
+        """The job ``job_id``, if ``actor`` holds it: assigned or in progress."""
         row = self._find(request)
-        worker = _text(request, "worker", required=True)
+        actor = _text(request, "actor", required=True)
         if row["state"] not in HELD_STATES:
             raise BoardError("%s is %s, not assigned or in progress" % (_name(row), row["state"]))
-        if row["worker"] != worker:
-            raise BoardError("%s is assigned to %r; only that worker can %s it" % (_name(row), row["worker"], verb))
+        if row["assigned_actor"] != actor:
+            raise BoardError(
+                "%s is assigned to %r; only that actor can %s it" % (_name(row), row["assigned_actor"], verb)
+            )
         return row
 
     def _find(self, request: Mapping[str, Any]) -> sqlite3.Row:
@@ -422,10 +427,10 @@ class JobBoard:
         job: Dict[str, Any] = {
             "job_id": _name(row),
             "kind": row["kind"],
-            "station": row["station"],
+            "source_actor": row["source_actor"],
             "data": json.loads(row["data"]),
             "state": row["state"],
-            "worker": row["worker"],
+            "assigned_actor": row["assigned_actor"],
             "latest_status": row["latest_status"],
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
@@ -435,24 +440,29 @@ class JobBoard:
             if row[key] is not None:
                 job[key] = row[key]
         job["refusals"] = [
-            {"worker": r["worker"], "reason": r["reason"], "at": r["at"]}
+            {"actor": r["actor"], "reason": r["reason"], "at": r["at"]}
             for r in self.db.execute("SELECT * FROM refusals WHERE job_id = ? ORDER BY at", (row["id"],))
         ]
-        # Either way the worker has missed an update the board expected of it:
+        # Either way the assigned actor has missed an update the board expected:
         # its answer to the assignment, then its heartbeat while it does the job.
         if row["state"] == ASSIGNED:
             job["stale"] = self._overdue(row)
         elif row["state"] == IN_PROGRESS:
-            job["stale"] = self.is_stale(row["worker"])
+            job["stale"] = self.is_stale(row["assigned_actor"])
+        if row["state"] in OPEN_STATES:
+            # Only a source that was sending heartbeats can go quiet: a person
+            # or a script that posts a job never promised any.
+            job["source_stale"] = row["source_actor"] in self.heartbeats and self.is_stale(row["source_actor"])
         return job
 
-    def _worker(self, worker: str) -> Dict[str, Any]:
-        beat: Optional[Heartbeat] = self.heartbeats.get(worker)
-        reply: Dict[str, Any] = {"worker": worker, "known": beat is not None, "stale": self.is_stale(worker)}
+    def _actor(self, actor: str) -> Dict[str, Any]:
+        beat: Optional[Heartbeat] = self.heartbeats.get(actor)
+        reply: Dict[str, Any] = {"actor": actor, "known": beat is not None, "stale": self.is_stale(actor)}
         if beat is not None:
             reply.update(mode=beat.mode, state=beat.state, last_error=beat.last_error, age_s=self.clock() - beat.at)
         held = self.db.execute(
-            "SELECT * FROM jobs WHERE state IN (?, ?) AND worker = ? ORDER BY id LIMIT 1", (*HELD_STATES, worker)
+            "SELECT * FROM jobs WHERE state IN (?, ?) AND assigned_actor = ? ORDER BY id LIMIT 1",
+            (*HELD_STATES, actor),
         ).fetchone()
         reply["job_id"] = _name(held) if held is not None else ""
         return reply

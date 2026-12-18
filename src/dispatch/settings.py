@@ -47,7 +47,7 @@ def _names(attributes: Mapping[str, Any], key: str, *, required: bool) -> List[s
 @dataclass(frozen=True)
 class Settings:
     kinds: List[str]
-    station_priority: List[str]
+    source_priority: List[str]
     heartbeat_stale_sec: float
     assignment_timeout_sec: float
     store: str
@@ -59,7 +59,7 @@ class Settings:
             raise ConfigError("'store' must be a file path")
         return cls(
             kinds=_names(attributes, "kinds", required=True),
-            station_priority=_names(attributes, "station_priority", required=False),
+            source_priority=_names(attributes, "source_priority", required=False),
             heartbeat_stale_sec=_seconds(attributes, "heartbeat_stale_sec", HEARTBEAT_STALE_SEC_DEFAULT),
             assignment_timeout_sec=_seconds(attributes, "assignment_timeout_sec", ASSIGNMENT_TIMEOUT_SEC_DEFAULT),
             store=store.strip() if store else default_store(env),
