@@ -64,10 +64,10 @@ async def test_a_package_job_from_post_to_done(service):
     )["job_id"]
     await call(service, {"heartbeat": {"worker": "tracer2a", "mode": "wait_for_job", "state": "running"}})
 
-    claimed = await call(service, {"next_job": {"worker": "tracer2a"}})
-    assert claimed["available"] is True
-    assert claimed["job"]["job_id"] == job_id
-    assert claimed["job"]["data"]["slot"] == 3
+    assigned = await call(service, {"request_job": {"worker": "tracer2a", "kinds": ["package"]}})
+    assert assigned["available"] is True
+    assert assigned["job"]["job_id"] == job_id
+    assert assigned["job"]["data"]["slot"] == 3
 
     for handoff in ("at_pickup", "handed_over", "at_dropoff", "taken"):
         reply = await call(service, {"update_data": {"job_id": job_id, "data": {"handoff": handoff}}})
@@ -76,7 +76,7 @@ async def test_a_package_job_from_post_to_done(service):
 
     await call(service, {"finish_job": {"job_id": job_id, "state": "done", "worker": "tracer2a"}})
     assert (await call(service, {"get_job": {"job_id": job_id}}))["job"]["state"] == "done"
-    assert (await call(service, {"next_job": {"worker": "tracer2a"}})) == {"available": False}
+    assert (await call(service, {"request_job": {"worker": "tracer2a", "kinds": ["package"]}})) == {"available": False}
 
     status = await call(service, {"status": {}})
     assert status["jobs"]["done"] == 1
@@ -93,7 +93,7 @@ async def test_a_refused_call_raises(service):
     [
         {},
         {"comment": "only a comment"},
-        {"get_job": {"job_id": "j-0001"}, "list_jobs": {}},
+        {"get_job": {"job_id": "package-1"}, "list_jobs": {}},
         {"launch": {}},
         {"command": "list_jobs"},
         {"list_jobs": "not an object"},

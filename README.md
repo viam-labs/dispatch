@@ -1,7 +1,7 @@
 # Module dispatch
 
 A Viam module that coordinates office robots through a job board. Stations
-post jobs, robots claim them one at a time, and both sides read and patch
+post jobs, robots are assigned them one at a time, and both sides read and patch
 the job's free-form data. The board knows no workflow: the steps live in each
 robot's routine (for example a
 [`viam-labs:service:routine`](https://app.viam.com/module/viam-labs/routine)),
@@ -11,7 +11,7 @@ and each station decides how it loads the robot.
 
 - [`viam:dispatch:job-board`](viam_dispatch_job-board.md) — a
   generic service whose DoCommands are the board's calls (`post_job`,
-  `next_job`, `update_data`, `finish_job`, …). The
+  `request_job`, `start_job`, `refuse_job`, `update_data`, `finish_job`, …). The
   [model documentation](viam_dispatch_job-board.md) is the reference
   for every config attribute and call.
 
@@ -22,7 +22,7 @@ and each station decides how it loads the robot.
 
 | Module | Owns |
 | --- | --- |
-| `board.py` | `JobBoard`: the jobs (in SQLite), their state rules, the claim order, and the workers' heartbeats (in memory). No Viam imports. |
+| `board.py` | `JobBoard`: the jobs (in SQLite), their state rules, the assignment order, and the workers' heartbeats (in memory). No Viam imports. |
 | `settings.py` | The config attributes, read, defaulted and checked. |
 | `service.py` | The Viam model: config and reconfigure, and the DoCommand request shape. |
 

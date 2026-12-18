@@ -6,14 +6,16 @@ attribute and call; read those rather than guessing.
 
 ## What this is, and what it is not
 
-A job board. It enforces a job's state (`queued → claimed → done | failed`,
+A job board. It enforces a job's state (`queued → assigned → in_progress → done | failed`,
 or `canceled`) and nothing else. Keep it that way:
 
 - It never interprets a job's `kind` or `data`. Workflow belongs
   in the robot's routine; how a station loads a robot belongs to the station.
 - It makes no outbound calls, has no dependencies and commands no motion.
-- It does not requeue a stale job on its own: the item may already be on the
-  robot.
+- It does not requeue a job `in_progress` on its own, stale or not: the item
+  may already be on the robot. It does not requeue an assignment the
+  worker never answered either: the job stays with its worker until another worker asks for one
+  (`assignment_timeout_sec`).
 
 A new behaviour that needs the board to understand a job is a sign it
 belongs somewhere else. Say so before building it.
@@ -25,7 +27,7 @@ belongs somewhere else. Say so before building it.
   tests.
 - Every board method runs without awaiting, so each call is atomic on the
   module's event loop. Do not add an `await` inside one: two robots could
-  then claim the same job.
+  then be assigned the same job.
 - A new call or attribute gets a row in the model documentation in the same
   change; a test checks every call has one.
 - Run `ruff check`, `ruff format --check` (0.17.0 exactly) and the tests
