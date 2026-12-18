@@ -93,7 +93,7 @@ async def test_a_refused_call_raises(service):
     [
         {},
         {"comment": "only a comment"},
-        {"get_job": {"job_id": "j-0001"}, "list_jobs": {}},
+        {"get_job": {"job_id": "package-1"}, "list_jobs": {}},
         {"launch": {}},
         {"command": "list_jobs"},
         {"list_jobs": "not an object"},
