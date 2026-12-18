@@ -26,7 +26,7 @@ robot's routine, and each station decides how it loads the robot.
 | --- | --- | --- | --- |
 | `kinds` | list of strings | Required | The job kinds the board accepts. A robot's routine runs the mode named by a job's kind, so list only kinds the routine has a mode for; `post_job` refuses any other. |
 | `station_priority` | list of strings | Optional | Stations in priority order, highest first. `request_job` hands out the oldest available job from the highest-priority station. Stations not listed come after the listed ones. Default: none, so oldest first. |
-| `heartbeat_stale_sec` | number | Optional | A worker whose last heartbeat is older than this is stale, and so is any job it holds. Default `60`. |
+| `heartbeat_stale_sec` | number | Optional | A worker whose last heartbeat is older than this is stale, and so is any job it has in progress. Default `60`. |
 | `assignment_timeout_sec` | number | Optional | How long a worker has to start or refuse a job it was assigned. After that the job is stale, and `request_job` can give it to another worker. Default `60`. |
 | `store` | string | Optional | Path of the SQLite file that holds the jobs. Default `jobs.sqlite` in the module's data directory (`$VIAM_MODULE_DATA`), which survives module upgrades. `":memory:"` keeps jobs in memory only, so they are lost when the module restarts. The job format is still changing and stores are not migrated, so use `":memory:"` for now, or delete the file after an upgrade. |
 
@@ -47,7 +47,7 @@ The service has no dependencies.
 | `assigned_at`, `started_at`, `finished_at` | Board | Unix times, each present once it has happened. A refusal clears `assigned_at`; a reassignment resets it. |
 | `refusals` | Board | Every worker that refused the job: `[{"worker", "status", "at"}]`, where `status` is the `latest_status` sent with the refusal |
 | `reassignments` | Board | How many times the job was taken from a worker that did not answer its assignment in time and assigned to another |
-| `stale` | Board | `assigned` and `in_progress` jobs only: the worker has missed an update the board expected. Either its heartbeat is missing or older than `heartbeat_stale_sec`, or it has neither started nor refused the job within `assignment_timeout_sec`. |
+| `stale` | Board | `assigned` and `in_progress` jobs only: the worker has missed an update the board expected. For an `assigned` job, it has neither started nor refused the job within `assignment_timeout_sec`; heartbeats do not count. For a job `in_progress`, its heartbeat is missing or older than `heartbeat_stale_sec`. |
 
 **State rules.** These are the only rules the board enforces.
 

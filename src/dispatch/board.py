@@ -439,9 +439,12 @@ class JobBoard:
             {"worker": r["worker"], "status": r["status"], "at": r["at"]}
             for r in self.db.execute("SELECT * FROM refusals WHERE job_id = ? ORDER BY at", (row["id"],))
         ]
-        if row["state"] in HELD_STATES:
-            # Either way the worker has missed an update the board expected of it.
-            job["stale"] = self.is_stale(row["worker"]) or self._overdue(row)
+        # Either way the worker has missed an update the board expected of it:
+        # its answer to the assignment, then its heartbeat while it does the job.
+        if row["state"] == ASSIGNED:
+            job["stale"] = self._overdue(row)
+        elif row["state"] == IN_PROGRESS:
+            job["stale"] = self.is_stale(row["worker"])
         return job
 
     def _worker(self, worker: str) -> Dict[str, Any]:

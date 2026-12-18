@@ -377,7 +377,6 @@ def test_an_assignment_nobody_answers_stays_assigned_and_goes_stale(board, clock
     request(board)
     assigned_at = clock()
     clock.advance(60)
-    board.heartbeat({"worker": "tracer2a"})
     assert board.get_job({"job_id": job_id})["job"]["stale"] is False
     clock.advance(30)
     job = board.get_job({"job_id": job_id})["job"]
@@ -387,19 +386,28 @@ def test_an_assignment_nobody_answers_stays_assigned_and_goes_stale(board, clock
     assert board.get_worker({"worker": "tracer2a"})["job_id"] == job_id
 
 
-def test_a_job_is_stale_when_its_worker_missed_either_update(board, clock):
+def test_heartbeats_do_not_count_for_an_assigned_job(board, clock):
     job_id = post(board, clock)
     request(board)
-    for _ in range(9):
+    assert board.get_worker({"worker": "tracer2a"})["known"] is False
+    clock.advance(59)
+    assert board.get_job({"job_id": job_id})["job"]["stale"] is False, "no heartbeat, but still in time"
+    for _ in range(3):
         clock.advance(10)
         board.heartbeat({"worker": "tracer2a"})
-    job = board.get_job({"job_id": job_id})["job"]
-    assert job["stale"] is True, "heartbeats arrive, but the assignment went unanswered"
+    assert board.get_job({"job_id": job_id})["job"]["stale"] is True, "heartbeats arrive, but no answer"
     assert board.get_worker({"worker": "tracer2a"})["stale"] is False
+
+
+def test_once_in_progress_only_the_heartbeat_counts(board, clock):
+    job_id = post(board, clock)
+    request(board)
+    clock.advance(600)
+    board.heartbeat({"worker": "tracer2a"})
     board.start_job({"job_id": job_id, "worker": "tracer2a"})
-    assert board.get_job({"job_id": job_id})["job"]["stale"] is False
+    assert board.get_job({"job_id": job_id})["job"]["stale"] is False, "the late answer no longer matters"
     clock.advance(61)
-    assert board.get_job({"job_id": job_id})["job"]["stale"] is True, "in progress, and the heartbeat stopped"
+    assert board.get_job({"job_id": job_id})["job"]["stale"] is True
 
 
 def test_an_overdue_assignment_goes_to_the_next_worker_that_asks(board, clock):
@@ -408,7 +416,6 @@ def test_an_overdue_assignment_goes_to_the_next_worker_that_asks(board, clock):
     clock.advance(30)
     assert request(board, "tracer2b") == {"available": False}
     clock.advance(31)
-    board.heartbeat({"worker": "tracer2b"})
     job = request(board, "tracer2b")["job"]
     assert job["job_id"] == job_id and job["state"] == "assigned" and job["worker"] == "tracer2b"
     assert job["assigned_at"] == job["updated_at"] == clock()
@@ -502,7 +509,6 @@ def test_the_assignment_timeout_is_a_setting(clock):
     job_id = post(board, clock)
     board.request_job({"worker": "tracer2a", "kinds": ["package"]})
     clock.advance(6)
-    board.heartbeat({"worker": "tracer2a"})
     assert board.get_job({"job_id": job_id})["job"]["stale"] is True
     board.configure(kinds=["package"], station_priority=[], heartbeat_stale_sec=60, assignment_timeout_sec=600)
     assert board.get_job({"job_id": job_id})["job"]["stale"] is False
