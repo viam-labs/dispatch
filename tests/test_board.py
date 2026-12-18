@@ -223,14 +223,12 @@ def test_a_refused_job_goes_back_to_the_queue_for_other_workers(board, clock):
     job_id = post(board, clock)
     request(board, "tracer2a")
     clock.advance(1)
-    assert board.refuse_job({"job_id": job_id, "worker": "tracer2a", "latest_status": "dropoff unreachable"}) == {
-        "ok": True
-    }
+    assert board.refuse_job({"job_id": job_id, "worker": "tracer2a", "reason": "dropoff unreachable"}) == {"ok": True}
     job = board.get_job({"job_id": job_id})["job"]
     assert job["state"] == "queued"
     assert job["worker"] == "" and "assigned_at" not in job
-    assert job["refusals"] == [{"worker": "tracer2a", "status": "dropoff unreachable", "at": clock()}]
-    assert job["latest_status"] == "dropoff unreachable"
+    assert job["refusals"] == [{"worker": "tracer2a", "reason": "dropoff unreachable", "at": clock()}]
+    assert job["latest_status"] == "", "a refusal's reason stays with the refusal"
     assert request(board, "tracer2b")["job"]["job_id"] == job_id
 
 

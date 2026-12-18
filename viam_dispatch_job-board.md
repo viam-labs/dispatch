@@ -42,10 +42,10 @@ The service has no dependencies.
 | `data` | Station, then station or robot | Everything else, as a JSON object the board stores and never reads. Set by `post_job`, patched by `update_data` while the job is open. |
 | `state` | Board | `queued`, `assigned`, `in_progress`, `done`, `failed` or `canceled` |
 | `worker` | Board | The robot that holds it: the one it is assigned to, and that then does it |
-| `latest_status` | Station or robot | One free-form line on where the job stands, such as `driving to pickup` or `dropoff unreachable`. Any call that changes the job can replace it, until the job is final. The board never reads it. |
+| `latest_status` | Station or robot | One free-form line on where the job stands, such as `driving to pickup` or `waiting to be loaded`. `post_job`, `start_job`, `update_data`, `finish_job` and `cancel_job` can each replace it, until the job is final. The board never reads it. |
 | `created_at`, `updated_at` | Board | Unix times. `updated_at` moves on every change: assignment, reassignment, start, refusal, data patch, finish, cancel. |
 | `assigned_at`, `started_at`, `finished_at` | Board | Unix times, each present once it has happened. A refusal clears `assigned_at`; a reassignment resets it. |
-| `refusals` | Board | Every worker that refused the job: `[{"worker", "status", "at"}]`, where `status` is the `latest_status` sent with the refusal |
+| `refusals` | Board | Every worker that refused the job: `[{"worker", "reason", "at"}]`. The reason is kept only here; a refusal leaves `latest_status` alone. |
 | `reassignments` | Board | How many times the job was taken from a worker that did not answer its assignment in time and assigned to another |
 | `stale` | Board | `assigned` and `in_progress` jobs only: the worker has missed an update the board expected. For an `assigned` job, it has neither started nor refused the job within `assignment_timeout_sec`; heartbeats do not count. For a job `in_progress`, its heartbeat is missing or older than `heartbeat_stale_sec`. |
 
@@ -98,7 +98,7 @@ refused call returns an error.
 | `post_job` | Station | `kind`, `station` (required); `data`, `latest_status`. Any other field is refused: put it in `data`. | `{"job_id": "package-1"}` |
 | `request_job` | Robot | `worker`, `kinds`: the job kinds this worker can do, all among the configured `kinds` | Assigns the worker the next job of one of `kinds` that it has not refused, from the queued jobs and the assignments other workers did not answer in time: `{"available": true, "job": {...}}`, or `{"available": false}`. A worker that already holds a job, `assigned` or `in_progress`, gets that job again, whatever its kind, so a routine that restarts mid-job picks up where it was. |
 | `start_job` | The assigned robot | `job_id`, `worker`; `latest_status` | `{"ok": true}`. The job moves to `in_progress` and can no longer be refused. Starting a job already in progress changes nothing but the `latest_status` it carries, so a routine that restarts mid-job can repeat the call. |
-| `refuse_job` | The assigned robot | `job_id`, `worker`; `latest_status`, which is also kept in the job's `refusals` | `{"ok": true}`. The job goes back to `queued` for other workers, and this worker is never assigned it again. Only while the job is `assigned`. |
+| `refuse_job` | The assigned robot | `job_id`, `worker`; `reason`, kept in the job's `refusals` | `{"ok": true}`. The job goes back to `queued` for other workers, and this worker is never assigned it again. Only while the job is `assigned`. |
 | `get_job` | Anyone | `job_id` | `{"job": {...}}` |
 | `update_data` | Station or robot | `job_id`, and `data`, `latest_status` or both. `data` is a [JSON merge patch](https://www.rfc-editor.org/rfc/rfc7386) applied to the job's data. Each key replaces the one there, an object merges into an object, and null removes the key. Only until the job is final. | `{"ok": true, "data": {...}}`, the job's data after the patch |
 | `finish_job` | The robot holding the job | `job_id`, `worker`, `state` (`done` or `failed`); `latest_status` | `{"ok": true}` |
@@ -156,7 +156,7 @@ Later steps wait on the handoff with `get_job` and
 A mode can check a job before starting it, and refuse it if the robot can't
 do it. For example, ask navigation whether `job.data.dropoff` is reachable,
 and on `result.feasible == false` send
-`{"refuse_job": {"job_id": "{{job.job_id}}", "worker": "tracer2a", "latest_status": "dropoff unreachable"}}`
+`{"refuse_job": {"job_id": "{{job.job_id}}", "worker": "tracer2a", "reason": "dropoff unreachable"}}`
 and go back to `wait_for_job`. Otherwise send
 `{"start_job": {"job_id": "{{job.job_id}}", "worker": "tracer2a"}}` before
 the robot moves: from there the job is the robot's to finish, as `done` or
