@@ -14,8 +14,10 @@ or `canceled`) and nothing else. Keep it that way:
 - It makes no outbound calls, has no dependencies and commands no motion.
 - It does not requeue a job `in_progress` on its own, stale or not: the item
   may already be on the robot. It does not requeue an assignment the
-  worker never answered either: the job stays with its worker until another worker asks for one
-  (`assignment_timeout_sec`).
+  actor never answered either: the job stays with its actor until another
+  actor asks for one (`assignment_timeout_sec`).
+- It keeps no roles. Anything that calls it is an actor; being a job's
+  source or its assigned actor is a fact about that job.
 
 A new behaviour that needs the board to understand a job is a sign it
 belongs somewhere else. Say so before building it.
@@ -26,7 +28,7 @@ belongs somewhere else. Say so before building it.
   wires it to the DoCommand shape. New behaviour goes in `board.py` with
   tests.
 - Every board method runs without awaiting, so each call is atomic on the
-  module's event loop. Do not add an `await` inside one: two robots could
+  module's event loop. Do not add an `await` inside one: two actors could
   then be assigned the same job.
 - A new call or attribute gets a row in the model documentation in the same
   change; a test checks every call has one.

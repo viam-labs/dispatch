@@ -22,7 +22,7 @@ and each station decides how it loads the robot.
 
 | Module | Owns |
 | --- | --- |
-| `board.py` | `JobBoard`: the jobs (in SQLite), their state rules, the assignment order, and the workers' heartbeats (in memory). No Viam imports. |
+| `board.py` | `JobBoard`: the jobs (in SQLite), their state rules, the assignment order, and the actors' heartbeats (in memory). No Viam imports. |
 | `settings.py` | The config attributes, read, defaulted and checked. |
 | `service.py` | The Viam model: config and reconfigure, and the DoCommand request shape. |
 
