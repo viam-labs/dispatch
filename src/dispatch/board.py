@@ -63,7 +63,7 @@ CREATE INDEX IF NOT EXISTS jobs_state ON jobs (state);
 CREATE TABLE IF NOT EXISTS refusals (
     job_id  INTEGER NOT NULL,
     worker  TEXT NOT NULL,
-    status  TEXT NOT NULL DEFAULT '',
+    reason  TEXT NOT NULL DEFAULT '',
     at      REAL NOT NULL,
     PRIMARY KEY (job_id, worker)
 );
@@ -255,20 +255,19 @@ class JobBoard:
         """Puts an assigned job back in the queue for other workers. Only the
         worker it is assigned to can refuse it, and only before it starts the
         job: after that the item may already be on the robot. ``request_job``
-        never assigns it to this worker again."""
+        never assigns it to this worker again. Its ``reason`` is kept with the
+        refusal, not in the job's status line."""
         row = self._held_by(request, "refuse")
         if row["state"] != ASSIGNED:
             raise BoardError("%s is in progress. Finish it as failed instead" % _name(row))
-        status = _status(request)
         now = self.clock()
         self.db.execute(
-            "INSERT OR REPLACE INTO refusals (job_id, worker, status, at) VALUES (?, ?, ?, ?)",
-            (row["id"], row["worker"], status or "", now),
+            "INSERT OR REPLACE INTO refusals (job_id, worker, reason, at) VALUES (?, ?, ?, ?)",
+            (row["id"], row["worker"], _text(request, "reason"), now),
         )
         self.db.execute(
-            "UPDATE jobs SET state = ?, worker = '', assigned_at = NULL, updated_at = ?,"
-            " latest_status = COALESCE(?, latest_status) WHERE id = ?",
-            (QUEUED, now, status, row["id"]),
+            "UPDATE jobs SET state = ?, worker = '', assigned_at = NULL, updated_at = ? WHERE id = ?",
+            (QUEUED, now, row["id"]),
         )
         return {"ok": True}
 
@@ -436,7 +435,7 @@ class JobBoard:
             if row[key] is not None:
                 job[key] = row[key]
         job["refusals"] = [
-            {"worker": r["worker"], "status": r["status"], "at": r["at"]}
+            {"worker": r["worker"], "reason": r["reason"], "at": r["at"]}
             for r in self.db.execute("SELECT * FROM refusals WHERE job_id = ? ORDER BY at", (row["id"],))
         ]
         # Either way the worker has missed an update the board expected of it:
